@@ -14,7 +14,25 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Muse Gadgets
+# M5Stack Stack-Chan — Meta Muse Gadget Port
+
+<p align="center">
+  <a href="https://youtube.com/shorts/7fQiPjEAHQk">
+    <img src="esp32/devices/images/m5stack-stackchan.jpg" width="600" alt="M5Stack Stack-Chan running Muse Gadget">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://youtube.com/shorts/7fQiPjEAHQk"><b>▶️ Watch Live Demo on YouTube</b></a> &nbsp;|&nbsp;
+  <a href="esp32/devices/m5stack-stackchan.md"><b>📖 Full Setup Guide &amp; Pinout</b></a> &nbsp;|&nbsp;
+  <a href="https://github.com/facebookincubator/muse-gadget-sdk/pull/538"><b>🚀 Upstream Meta PR #538</b></a>
+</p>
+
+An expressive desktop AI robot pairing the **M5Stack CoreS3** with the **Stack-Chan motorized pan/tilt base**, bringing Meta's Muse conversational AI into physical hardware with voice-synchronized 2-DOF head kinematics, 12x WS2812C RGB LED dynamics, R2-D2 acoustic feedback, and auto-torque battery conservation.
+
+---
+
+## Muse Gadgets
 
 <p align="center">
   <picture>

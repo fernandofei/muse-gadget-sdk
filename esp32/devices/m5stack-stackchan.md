@@ -18,6 +18,8 @@ limitations under the License.
 
 ![M5Stack Stack-Chan running Muse Gadget](images/m5stack-stackchan.jpg)
 
+▶️ **[Watch Live Demo on YouTube](https://youtube.com/shorts/7fQiPjEAHQk)**
+
 Full board support for the **M5Stack Stack-Chan** desktop robot, pairing the **M5Stack CoreS3** controller with the **Stack-Chan motorized pan/tilt base**.
 
 This port brings Muse's conversational AI presence into a physical robot with expressive physical pan/tilt head kinematics, dynamic RGB LED animations, interactive acoustic feedback, and comprehensive battery/power-saving management.
