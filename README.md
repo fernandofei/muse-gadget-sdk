@@ -25,10 +25,11 @@ limitations under the License.
 <p align="center">
   <a href="https://youtube.com/shorts/7fQiPjEAHQk"><b>▶️ Watch Live Demo on YouTube</b></a> &nbsp;|&nbsp;
   <a href="esp32/devices/m5stack-stackchan.md"><b>📖 Full Setup Guide &amp; Pinout</b></a> &nbsp;|&nbsp;
+  <a href="test-logs/README.md"><b>🧪 Hardware Test Logs</b></a> &nbsp;|&nbsp;
   <a href="https://github.com/facebookincubator/muse-gadget-sdk/pull/538"><b>🚀 Upstream Meta PR #538</b></a>
 </p>
 
-An expressive desktop AI robot pairing the **M5Stack CoreS3** with the **Stack-Chan motorized pan/tilt base**, bringing Meta's Muse conversational AI into physical hardware with voice-synchronized 2-DOF head kinematics, 12x WS2812C RGB LED dynamics, R2-D2 acoustic feedback, and auto-torque battery conservation.
+An expressive desktop AI robot pairing the **M5Stack CoreS3** with the **Stack-Chan motorized pan/tilt base**, bringing Meta's Muse conversational AI into physical hardware with voice-synchronized 2-DOF head kinematics, pitch stall protection, 12x WS2812C RGB LED dynamics, and auto-torque battery conservation.
 
 ---
 
