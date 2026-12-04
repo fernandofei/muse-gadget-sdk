@@ -22,6 +22,9 @@
 #if CONFIG_MUSE_AVATAR_SYNC
 #include "avatar_sync.h"
 #include "muse_avatar.h"
+#if CONFIG_MUSE_PIXEL_AVATAR && CONFIG_LV_USE_SNAPSHOT
+#include "muse_pixel_avatar.h"
+#endif
 #endif
 
 #include <stdio.h>
@@ -477,14 +480,17 @@ static bool op_hatch_linked(void) {
 }
 
 static bool op_hatch_vm(const char *want_vm, char *vm_id, size_t id_cap, char *vm_name, size_t name_cap,
-                        char **vm_token) {
+                        char **vm_token, char *host, size_t host_cap, muse_device_auth_t *auth) {
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
     // BLE only: its one caller, the Muse session's VM lookup, never runs (no
     // Wi-Fi), and the account API it would reach needs the network.
     (void)want_vm; (void)vm_id; (void)id_cap; (void)vm_name; (void)name_cap; (void)vm_token;
+    (void)host; (void)host_cap;
+    *auth = (muse_device_auth_t){ .mode = MUSE_DEVICE_AUTH_KEYLESS };   // set even on failure (muse_link.h)
     return false;
 #else
-    return s_linked && app_hatch_vm_credentials(want_vm, vm_id, id_cap, vm_name, name_cap, vm_token);
+    return s_linked && app_hatch_vm_credentials(want_vm, vm_id, id_cap, vm_name, name_cap, vm_token,
+                                                host, host_cap, auth);
 #endif
 }
 
@@ -494,7 +500,7 @@ static bool op_sdk_token_set(const char *token) {
     if (!identity_set_sdk_token(token)) return false;
     char fp[TOKEN_FP_TEXT_LEN];
     ESP_LOGI(TAG, "SDK token (%s) set in settings, restarting to use it", token_fp_text(token, fp));
-    muse_restart(MUSE_RESTART_SETUP);
+    muse_restart_soon(MUSE_RESTART_SETUP);   // off the UI task's stack
     return true;
 }
 
@@ -725,6 +731,9 @@ static void keeper_task(void *arg) {
         bool have = s_ssid[0] != '\0' || WIFI_OVERRIDE;
         napped = napped && s_nap;
         bool stop_wifi = !muse_settings_wifi_on() || !have;
+#if CONFIG_MUSE_PIXEL_AVATAR && CONFIG_LV_USE_SNAPSHOT
+        stop_wifi=stop_wifi || muse_pixel_avatar_test_boot_offline();
+#endif
         wifi_stopped = wifi_stopped && stop_wifi;
         if (stop_wifi) {
             // A dropped connection may still have a reconnect timer pending.
@@ -1149,7 +1158,15 @@ void muse_glue_led_state(led_state_t state) {
             st = MUSE_LINK_OFFLINE;
             break;
         case LED_STATE_ERROR:
+        case LED_STATE_DEVICE_RELINK_NEEDED:
+        case LED_STATE_DEVICE_REJECTED:
+        case LED_STATE_VM_PROOF_MISMATCH:
+        case LED_STATE_ATTESTATION_FAILED:
             st = MUSE_LINK_ERROR;
+            break;
+        case LED_STATE_DEVICE_WAITING_UNLOCK:
+        case LED_STATE_DEVICE_AUTH_UNAVAILABLE:
+            st = MUSE_LINK_OFFLINE;
             break;
     }
     muse_link_set_state(st);

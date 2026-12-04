@@ -17,6 +17,7 @@
 #include "muse_restart.h"
 #include "muse_crashrec.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,12 +196,17 @@ void muse_boot_marks_log(const char *tag)
     ESP_LOGI(tag, "boot marks (ms since reset): %s", line);
 }
 
-void muse_restart(muse_restart_why_t why)
+static void run_pre(void)
 {
     if (s_pre && !s_pre_ran) {
         s_pre_ran = true;
         s_pre();   /* close links cleanly first */
     }
+}
+
+void muse_restart(muse_restart_why_t why)
+{
+    run_pre();
     if (esp_iris_mark_planned_restart) {
         (void)esp_iris_mark_planned_restart();   /* ESP-Iris's own record (ESP-Mosaico) */
     }
@@ -258,16 +264,14 @@ void IRAM_ATTR __attribute__((noreturn)) __wrap_esp_restart_noos(void)
 }
 #endif
 
-typedef struct {
-    muse_restart_why_t why;
-    uint32_t delay_ms;
-} later_t;
+/* Its why and delay come in its argument, delay_ms << 3 | why: each task its own, never a shared copy. */
+_Static_assert(MUSE_RESTART_WHY_COUNT <= 8, "why fits in 3 bits");
 
 static void later_task(void *arg)
 {
-    later_t l = *(later_t *)arg;
-    vTaskDelay(pdMS_TO_TICKS(l.delay_ms));
-    muse_restart(l.why);
+    uintptr_t v = (uintptr_t)arg;
+    vTaskDelay(pdMS_TO_TICKS((uint32_t)(v >> 3)));
+    muse_restart((muse_restart_why_t)(v & 7));
 }
 
 static void failure_task(void *arg)
@@ -357,10 +361,56 @@ bool muse_restart_test_failure(bool panic, uint32_t delay_ms)
 
 bool muse_restart_later(muse_restart_why_t why, int core, uint32_t delay_ms)
 {
-    static later_t l;
-    l.why = why;
-    l.delay_ms = delay_ms;
+    if (delay_ms > UINT32_MAX >> 3 || why < MUSE_RESTART_OTHER || why >= MUSE_RESTART_WHY_COUNT) {
+        return false;   /* over 6 days, or no such reason: not a restart request */
+    }
+    uintptr_t v = ((uintptr_t)delay_ms << 3) | (uintptr_t)why;
     BaseType_t c = core >= 0 && core < portNUM_PROCESSORS ? core : tskNO_AFFINITY;
-    return xTaskCreatePinnedToCore(later_task, "muse_restart", MUSE_RESTART_TASK_STACK, &l, configMAX_PRIORITIES - 2,
-                                   NULL, c) == pdPASS;
+    return xTaskCreatePinnedToCore(later_task, "muse_restart", MUSE_RESTART_TASK_STACK, (void *)v,
+                                   configMAX_PRIORITIES - 2, NULL, c) == pdPASS;
+}
+
+void muse_restart_soon_after(muse_restart_why_t why, uint32_t delay_ms)
+{
+    static atomic_bool s_soon;
+    if (atomic_exchange(&s_soon, true)) {
+        return;   /* one is on its way */
+    }
+    if (delay_ms > UINT32_MAX >> 3) {
+        delay_ms = UINT32_MAX >> 3;   /* muse_restart_later's longest (6 days): never at once for being long */
+    }
+    if (!muse_restart_later(why, -1, delay_ms)) {
+        muse_restart(why);   /* no restart task: on this stack, at once */
+    }
+}
+
+void muse_restart_soon(muse_restart_why_t why)
+{
+    muse_restart_soon_after(why, 0);
+}
+
+/* Out of a failure, on a stack sized for it: the links closed first, then unmarked. */
+static void restart_failure(void)
+{
+    run_pre();
+    ESP_LOGW(TAG, "restarting out of a failure");
+    esp_restart();   /* unmarked on purpose: a loop of them still counts */
+}
+
+static void failure_restart_task(void *arg)
+{
+    (void)arg;
+    restart_failure();
+}
+
+void muse_restart_failure_soon(void)
+{
+    static atomic_bool s_once;
+    if (atomic_exchange(&s_once, true)) {
+        return;   /* one is on its way */
+    }
+    if (xTaskCreatePinnedToCore(failure_restart_task, "muse_restart", MUSE_RESTART_TASK_STACK, NULL,
+                                configMAX_PRIORITIES - 2, NULL, tskNO_AFFINITY) != pdPASS) {
+        esp_restart();   /* no restart task: here, unmarked, without the pre step */
+    }
 }

@@ -68,7 +68,8 @@ cJSON *muse_apps_command(const char *command, cJSON *params, const char *request
 
 /* The console's app lines (tools/muse/app.py): "app.begin", then "app+=B64"
  * pieces of a .wasm file and "app=B64" (the last piece, then run it) or
- * "app.put=PATH" (write it to the VM) or "app.install.upload=[ID[:ICON:COLOR]
+ * "app.put=PATH" (write it to the VM, in an app's folder:
+ * workspace/gadgets/apps/NAME/...) or "app.install.upload=[ID[:ICON:COLOR]
  * [NAME]]" (install it). "app.install=PATH", or "app.install=ID[:ICON:COLOR]
  * PATH [NAME]" (ID "-" for the manifest's), installs one from the VM;
  * "app.run=ID" runs an installed app and "app.run=PATH" one from the VM (a
@@ -86,8 +87,10 @@ cJSON *muse_apps_command(const char *command, cJSON *params, const char *request
 bool muse_apps_console(const char *line);
 
 /* The gadget was unpaired: removes every installed app and file, so the next
- * owner's gadget doesn't carry the last one's. */
-void muse_apps_forget_all(void);
+ * owner's gadget doesn't carry the last one's. false: its mark, which a
+ * restart before the wipe is done needs, wasn't recorded (the wipe still
+ * starts). */
+bool muse_apps_forget_all(void);
 
 /* The gadget is moving to another VM: the running app stops, so one VM's
  * app doesn't carry on with the next VM. */

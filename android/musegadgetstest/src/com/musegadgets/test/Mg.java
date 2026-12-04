@@ -36,6 +36,7 @@ final class Mg {
     static final int CMD_ERROR = 25;
     static final int ERROR_PROOF_REQUIRED = 6;
     static final int CMD_STREAM_AUDIO = 29;
+    static final int CMD_DEVICE_ACTION = 30;
     static final int CMD_STREAM_VIDEO = 0x84;
     static final int CMD_UI_INPUT = 0x86;
     static final int SUB_FEATURE = 0xFE;
@@ -129,5 +130,28 @@ final class Mg {
 
     static long u32(byte[] b, int o) {
         return (b[o] & 0xffL) | (b[o + 1] & 0xffL) << 8 | (b[o + 2] & 0xffL) << 16 | (b[o + 3] & 0xffL) << 24;
+    }
+
+    /* device_action throughput_test (mgcommands.h, Throughput test) */
+    static final int DEVICE_ACTION_THROUGHPUT_TEST = 11;
+    static final int DATA_TYPE_THROUGHPUT_TEST = 20;
+
+    /** A throughput test packet of n bytes (4 or more), as the firmware makes them: the sequence (uint32 LE), then
+     * (seq + i) & 0xFF at byte i. */
+    static byte[] benchPacket(int seq, int n) {
+        byte[] b = new byte[n];
+        for (int i = 0; i < n; i++) {
+            b[i] = (byte) (i < 4 ? seq >> (8 * i) : seq + i);
+        }
+        return b;
+    }
+
+    /** The gadget's report at the end of a throughput test ([device_action, throughput_test, stop] then bytes,
+     * packets, ms and gaps as uint32 LE: 19 bytes): {bytes, packets, ms, gaps}, or null for any other message. */
+    static long[] benchReport(byte[] v) {
+        if (v.length < 19 || (v[0] & 0xff) != CMD_DEVICE_ACTION || v[1] != DEVICE_ACTION_THROUGHPUT_TEST || v[2] != 0) {
+            return null;
+        }
+        return new long[] {u32(v, 3), u32(v, 7), u32(v, 11), u32(v, 15)};
     }
 }

@@ -1412,12 +1412,19 @@ Things a phone app or other client has to get right beyond the header:
 command on every build, listed with a typed list `[10 fe 1e 0b]`. Send has
 the worker pump numbered MTU - 3 byte Data notifications as fast as the
 stack takes them (up to 16 a round, every 5 ms) until the duration or stop;
-receive counts the client's Data writes after its `change_data_type
-throughput_test`, ending at the next one-second tick after the duration, or
-on stop. Either reports `[1e 0b 00, bytes, packets, ms, gaps]`. It's `busy`
-while audio is live, playing or claimed, start_mic is `busy` while it runs,
-push-to-talk ends a send test (reported), and a disconnect ends either
-unreported. `tools/mg_ble_client.py bench` drives it.
+receive counts the client's Data writes while `throughput_test` is its
+`change_data_type` selection, made before or after the start (a selection
+holds until another one, a stream's start, or a disconnect), ending at
+the next one-second tick after the duration, or on stop. The start and the
+stop apply in line with the Data writes, even with replies waiting, so a
+write right after the start counts and one after the stop doesn't. Their
+answers (the send run's `change_data_type`, the report, a `busy`) wait in
+order for room in the reply outbox, and the run's packets wait for its
+`change_data_type`. Either reports
+`[1e 0b 00, bytes, packets, ms, gaps]`. It's `busy` while audio is live,
+playing or claimed, start_mic is `busy` while it runs, push-to-talk ends a
+send test (reported), and a disconnect ends either unreported.
+`tools/mg_ble_client.py bench` drives it.
 
 ## Token proof
 
@@ -1481,7 +1488,8 @@ A token refresh never changes it; reset or clear erases it.
   factory-test service doesn't notify the gadget's presses outside its open
   window. Identity and status reads, touch events and coordinates, and the
   writes stay as they are; test, bench and automation builds are unchanged
-  (`tests/test_owner_reads.py` lists every such read).
+  (`test_mg_ble`, `test_factory_test_access` and `tests/test_owner_reads.py`
+  cover them).
 - **Logs** never show a token or K: lengths and the first 4 bytes of a
   token's SHA-256 at most.
 

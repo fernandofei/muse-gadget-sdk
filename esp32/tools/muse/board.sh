@@ -13,12 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Build or flash Home Link for one board:
-#   tools/muse/board.sh build|flash <k10|s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|185b|185c|143c|143|146|lilygo175|mosaico|mosaico-video|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|atoms3|stopwatch|stopwatch-video|triviapod|xiao147|cores3|cores3lite|stackchan|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|echoear|p4lcd35|rorolee|lcd19|smartring-plus|s3lcd35> [serial|port]
-# Build log: /tmp/muse_build_<board>.log. flash finds the board's port by its
-# USB device (tools/muse/ports.py); with several of a kind attached, pass the
-# one's USB serial number (the MAC on native USB) or its port. Flashing from a
-# sandboxed agent needs the sandbox disabled (serial port access).
+# Build or flash Home Link for one board, or print its build directory (dir):
+#   tools/muse/board.sh build|flash|dir <k10|s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|185b|185c|143c|143|146|lilygo175|mosaico|mosaico-video|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|cores3|cores3lite|stackchan|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|echoear|esp-vocat-1.2|p4lcd35|rorolee|lcd19|smartring-plus|s3lcd35|wg1200|opengnd-sku01> [serial|port]
+# Logs: muse_build.log and muse_flash.log in the build directory. flash finds
+# the board's port by its USB device (tools/muse/ports.py); with several of a
+# kind attached, pass the one's USB serial number (the MAC on native USB) or its
+# port. Flashing from a sandboxed agent needs the sandbox disabled (serial port
+# access).
 # MUSE_BENCH=1 adds devices/sdkconfig.muse-bench (screenshots) and builds and
 # flashes in build-muse-<profile>-bench/, so neither build's sdkconfig hides
 # the other's.
@@ -40,7 +41,7 @@
 # ESP-Iris System Update bundle, never esptool (devices/README.md).
 set -uo pipefail
 umask 077   # build outputs, logs and images hold the SDK token: private
-cmd=${1:?build|flash}; board=${2:?k10|s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|185b|185c|143c|143|146|lilygo175|mosaico|mosaico-video|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|atoms3|stopwatch|stopwatch-video|triviapod|xiao147|cores3|cores3lite|stackchan|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|echoear|p4lcd35|rorolee|lcd19|smartring-plus|s3lcd35}
+cmd=${1:?build|flash|dir}; board=${2:?k10|s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|185b|185c|143c|143|146|lilygo175|mosaico|mosaico-video|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|cores3|cores3lite|stackchan|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|echoear|esp-vocat-1.2|p4lcd35|rorolee|lcd19|smartring-plus|s3lcd35|wg1200|opengnd-sku01}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 case $board in
     s3)      profile=waveshare-s3-175c;    target=esp32s3 ;;
@@ -64,6 +65,9 @@ case $board in
     aipi)    profile=aipi;                 target=esp32s3 ;;
     atk-box) profile=atk-dnesp32s3-box;     target=esp32s3 ;;
     atk-box2) profile=atk-dnesp32s3-box2;   target=esp32s3 ;;
+    ostb-echoear-2st) profile=ostb-echoear-2st; target=esp32s3 ;;
+    esp-vocat-1.2) profile=esp-vocat-1-2; target=esp32s3 ;;
+    # Compatibility alias for existing EchoEar build and flash commands.
     echoear) profile=ostb-echoear-2st; target=esp32s3 ;;
     box3)    profile=espressif-box-3;       target=esp32s3 ;;
     c6)      profile=waveshare-c6-18;      target=esp32c6 ;;
@@ -82,6 +86,7 @@ case $board in
     stopwatch) profile=m5stack-stopwatch;  target=esp32s3 ;;
     triviapod) profile=m5stack-triviapod; target=esp32s3 ;;
     stopwatch-video) profile=m5stack-stopwatch; target=esp32s3; extra=video-ble ;;   # musegadgets BLE + phone camera over BLE
+    l2)      profile=seeed-wio-tracker-l2;  target=esp32s3 ;;
     xiao147) profile=seeed-xiao-s3-147;    target=esp32s3 ;;
     cores3)  profile=m5stack-cores3;       target=esp32s3 ;;
     cores3lite) profile=m5stack-cores3lite; target=esp32s3 ;;
@@ -98,11 +103,13 @@ case $board in
     smartring-plus) profile=viewe-smartring-plus; target=esp32s3 ;;
     lcd19)   profile=waveshare-s3-lcd19;   target=esp32s3 ;;
     s3lcd35) profile=waveshare-s3-lcd-35;  target=esp32s3 ;;
+    wg1200)  profile=wxm-wg1200;           target=esp32s3; wg1200_dualboot=1 ;;
     # Its CH9102 USB-UART bridge drops out above 230400 baud.
     plus2)   profile=m5stack-stickc-plus2; target=esp32; baud=230400 ;;
     # The Core2's bridge is a CP2104 or a CH9102F: 230400 is safe on both.
     core2)   profile=m5stack-core2; target=esp32; baud=230400 ;;
     ai-passport) profile=ai-passport;      target=esp32c3 ;;
+    opengnd-sku01) profile=opengnd-sku01; target=esp32s3 ;;
     *) echo "unknown board $board"; exit 2 ;;
 esac
 baud=${baud:-460800}
@@ -121,14 +128,16 @@ if [ "$target" = esp32s31 ]; then
     [ -d "$MOSAICO_UTILS/esp-mosaico-vibe-mode" ] && vibe2=0.2
     echo "ESP-Mosaico: building for Vibe Mode ${vibe2:-0.1} (utils at $MOSAICO_UTILS)" >&2
 fi
-if [ -n "${IDF_EXPORT:-}" ]; then
+if [ "$cmd" = dir ]; then
+    :   # needs no ESP-IDF
+elif [ -n "${IDF_EXPORT:-}" ]; then
     . "$IDF_EXPORT" >/dev/null 2>&1
 elif ! command -v idf.py >/dev/null 2>&1; then
     for d in "$HOME/.espressif/esp-idf-v6.0.3" "${IDF_PATH:-}" "$HOME/esp/esp-idf-v6.0.3" "$HOME/esp/esp-idf-v6" "$HOME/esp/esp-idf"; do
         [ -n "$d" ] && [ -f "$d/export.sh" ] && { . "$d/export.sh" >/dev/null 2>&1; break; }
     done
 fi
-command -v idf.py >/dev/null 2>&1 || { echo "idf.py not found; activate ESP-IDF v6.0.3 first" >&2; exit 1; }
+[ "$cmd" = dir ] || command -v idf.py >/dev/null 2>&1 || { echo "idf.py not found; activate ESP-IDF v6.0.3 first" >&2; exit 1; }
 cd "$root"
 if [ -n "${extra:-}" ]; then
     B=build-muse-$profile-ble
@@ -174,7 +183,13 @@ if [ -n "${MUSE_POWER_TEST:-}" ]; then
     [ -f "devices/sdkconfig.muse-$power_profile-power-test" ] || { echo "no power-test overlay for $board" >&2; exit 2; }
     B=$B-power-test; defaults="$defaults;devices/sdkconfig.muse-$power_profile-power-test"
 fi
-log=/tmp/muse_build_$board.log
+# In the build directory, which only you can write: a fixed name in a shared /tmp
+# could be a link someone planted, and the redirect would overwrite its target.
+log=$root/$B/muse_build.log
+flog=$root/$B/muse_flash.log
+# dir: the build directory for these options, which tools/wg1200_dualboot.sh
+# signs and flashes from too.
+[ "$cmd" = dir ] && { echo "$root/$B"; exit 0; }
 # ESP-Mosaico: its Vibe Mode firmware installs an ESP-Iris System Update
 # bundle (the app and its partition table; never the bootloader or the
 # retained first 2 MB). Built with Espressif's tools, in a venv of their own.
@@ -209,9 +224,9 @@ mosaico_bundle() {
     rm -rf "$B/system-update"
     "$venv/bin/python" "$MOSAICO_UTILS/mosaico-tools/tools/prepare_system_update.py" \
         --partition-csv "$parts" --partition-table $B/partition_table/partition-table.bin \
-        --application $B/muse-gadget.bin --stage-dir $B/system-update --release "$(tr -d '[:space:]' < version.txt)" >> $log 2>&1 &&
+        --application $B/muse-gadget.bin --stage-dir $B/system-update --release "$(tr -d '[:space:]' < version.txt)" >> "$log" 2>&1 &&
     "$venv/bin/python" "$tools/esp_iris.py" bundle build $B/system-update/manifest.json \
-        --component-root $B/system-update --output $B/muse-gadget-system-update.irisfw >> $log 2>&1 || { tail -5 $log; return 1; }
+        --component-root $B/system-update --output $B/muse-gadget-system-update.irisfw >> "$log" 2>&1 || { tail -5 "$log"; return 1; }
     echo "System Update bundle: $B/muse-gadget-system-update.irisfw"
 }
 if [ "$cmd" = build ]; then
@@ -222,9 +237,10 @@ if [ "$cmd" = build ]; then
     # can recreate files mid-delete, so retry.
     clean() { for _ in 1 2 3; do rm -rf managed_components dependencies.lock 2>/dev/null && return; sleep 1; done; }
     clean
+    mkdir -p $B
     idf.py ${preview:-} -B $B -DIDF_TARGET=$target ${iris:-} -DSDKCONFIG=$B/sdkconfig \
         -DSDKCONFIG_DEFAULTS="$defaults" \
-        build > $log 2>&1; rc=$?
+        build > "$log" 2>&1; rc=$?
     [ $rc -eq 0 ] && [ -n "${iris:-}" ] && { mosaico_fits && mosaico_bundle || rc=1; }
     # BLE builds that take updates over BLE (MCUmgr SMP): the same image in an
     # MCUboot envelope, for the Muse app or tools/mg_ble_client.py dfu.
@@ -232,8 +248,9 @@ if [ "$cmd" = build ]; then
         python3 tools/muse/mcuboot_wrap.py $B/muse-gadget.bin || rc=1
     fi
     clean
-    grep -E "error:|undefined reference" $log | head -20
-    tail -3 $log
+    grep -E "error:|undefined reference" "$log" | head -20
+    tail -3 "$log"
+    [ $rc -eq 0 ] || echo "build log: $log"
     exit $rc
 fi
 if [ -n "${iris:-}" ]; then
@@ -247,6 +264,11 @@ if [ -n "${iris:-}" ]; then
     [ -e "$ws/projects/muse_gadget" ] || { mkdir -p "$ws/projects" && ln -s "$root" "$ws/projects/muse_gadget"; }
     cd "$ws" && exec python3 mosaico.py iris system-update --bundle "$root/$B/muse-gadget-system-update.irisfw" ${3:+--device-id $3}
 fi
+if [ -n "${wg1200_dualboot:-}" ]; then
+    # Never write @flash_args on WG1200: 0x0..0x81FFFF and 0xC20000..0xF20FFF
+    # hold the WeatherXM bootloader, X.509 cert, NVS and factory/ota_0 slots.
+    BUILD_DIR="$root/$B" exec "$root/tools/wg1200_dualboot.sh" install ${3:-}
+fi
 port=$(python "$root/tools/muse/ports.py" $board ${3:-}) || exit 1
 esptool="-m esptool"
 [ -n "${paced:-}" ] && esptool="$root/tools/muse/paced_esptool.py"
@@ -255,7 +277,6 @@ esptool="-m esptool"
 # would boot a half-written image); every region must come back "Hash of data
 # verified" (esptool checks each one's MD5 on the chip) and esptool must exit
 # 0; only then reset, then expect a boot within 60 s. The whole log is kept.
-flog=$(dirname "$log")/muse_flash_$board.log
 regions=$(awk 'NR>1 && NF>=2 {n++} END {print n+0}' "$B/flash_args")
 cd $B && python $esptool --chip $target -p $port -b $baud --before default-reset --after no-reset write-flash "@flash_args" > "$flog" 2>&1
 rc=$?

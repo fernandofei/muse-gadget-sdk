@@ -55,7 +55,7 @@ pairing and control protocols, so the same app pairs either.
 | `config.py` | Device state: the state directory, its JSON files and the SDK token |
 | `doctor.py`, `network.py` | `musegadget doctor`'s read-only checks, connectivity checks during setup |
 | `noise/` | Noise XX handshake, framing and service envelopes |
-| `data/` | The systemd unit, the OpenRC service script, the hash-pinned `requirements.lock` and the default `guide.md`, shipped in the package |
+| `data/` | The systemd unit, the OpenRC service script, the dinit service description, the hash-pinned `requirements.lock` and the default `guide.md`, shipped in the package |
 
 ## Prerequisites
 
@@ -127,8 +127,11 @@ root's uv use only the copy of the CA bundle it checked (`CA_FILE`, in
 
 Installer flags: `--sdk-token TOKEN`, `--run-as USER`, `--no-pair`, `--yes`,
 `--from SOURCE`, `--proxy URL`, `--no-proxy HOSTS`, `--uninstall`, `--purge`. The installer is ShellCheck-clean;
-keep it that way. Root runs everything under `/opt/musegadget`, so the
-installer never runs a file there that another account could have changed.
+keep it that way. It writes files from a pipe with `write_root_file` (a new
+root-only file beside the target, then a rename), never `install /dev/stdin`,
+which uutils' install (Ubuntu 26.04) refuses over an existing file. Root runs
+everything under `/opt/musegadget`, so the installer never runs a file there
+that another account could have changed.
 To move to a new uv, update `UV_VERSION` and both checksums for each target
 in `uv_release`, from the release's `.sha256` files and the binaries in the
 archives. `tests/test_install_sh.py` checks that each target has both.
@@ -199,6 +202,11 @@ never has a command's parameters, output or error message.
 - Connect to `wss://<noise_host>/v1/noise?vm_id=<vm_id>` with the per-VM bearer
   from `fetch_vms` in an `Authorization` header. A 401 or 403 on the upgrade
   means fetch fresh VM credentials, not retry the same bearer.
+- `fetch_vms`, the token refresh and the Noise upgrade carry a token, so they
+  follow at most five redirects, each within their origin
+  (`muse_api.same_origin`: scheme, host and port, the ESP32's rule), and a
+  refresh only on a 307 or 308. Any other redirect fails the request, which
+  the service retries and never takes for a rejected token.
 - After the Noise handshake, open `POST /api/gadget/control` on the VM's
   Gadget API service (`SERVICE_GADGET`, 6) and leave the body open. Every
   other request goes to the daemon (`SERVICE_DAEMON`). Both directions carry
@@ -243,9 +251,13 @@ never has a command's parameters, output or error message.
   the admission record. Do not imply that this client implements resumption.
 - Set the configured voice app ID on the Noise upgrade query. Per-request
   app-ID headers are not a substitute. Keep ordinary chat ACKs buffered.
-- Admit only `mcu-wearable` audio calls. Wait for HTTP success and matching
-  call/session readiness before microphone upload. Explicitly end the call
-  before upload EOS, including failure/cancellation paths, with bounded cleanup.
+- The admission record names no device class. Muse's wearable class
+  (`mcu-wearable`) drops speech it takes as not addressed to it, which loses a
+  call's opening sentences (#344). Spoken turns outside calls can still ask
+  for it (`device=` on `send_chat` and `send_voice`, below).
+- Wait for HTTP success and matching call/session readiness before microphone
+  upload. Explicitly end the call before upload EOS, including
+  failure/cancellation paths, with bounded cleanup.
 - PCM is signed 16-bit LE, mono 24 kHz, up to 960 samples per 40 ms upload.
   Bound response chunks, lines, decoded audio and playback. Silence keepalives
   are not activity and must not hold the mic gate shut.
@@ -296,8 +308,9 @@ never has a command's parameters, output or error message.
   ICE-lite check over UDP and RFC 4571 TCP at once (the first to answer
   carries the call), repeated as consent. Accept media only from the endpoint's
   SSRCs, inside the SRTP replay window, and bound every parse and reassembly.
-  Admit only `mcu-wearable` video. End the call explicitly on every path. Video
-  never blocks or ends the call; drops resume at a keyframe (ask with a PLI).
+  The JOIN names no device class either. End the call explicitly on every
+  path. Video never blocks or ends the call; drops resume at a keyframe (ask
+  with a PLI).
   `rtc_fake_edge.py` is the loopback media endpoint for tests.
 
 ## Adding a command

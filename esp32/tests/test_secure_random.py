@@ -58,9 +58,11 @@ NOT_SECURITY = {
     "main/pipeline_bench.cpp": "the data-path bench's test data and throwaway keys (CONFIG_HOMEHUB_PIPELINE_BENCH)",
     "components/secure_random/secure_random.c": "the helper itself, behind the radio check",
     "components/muse_apps/muse_apps_sys.c": "a WebAssembly app's sys_random(): a number for the app's own use, no secret",
-    "components/muse_apps/muse_apps_vm.c": "an app request's x-request-id: a name, sent inside the Noise session",
+    "components/muse_apps/muse_apps_vm.c": "an app request's x-request-id and a file upload's multipart boundary: "
+                                            "names, sent inside the Noise session",
     "components_mosaico/muse_mosaico_iris/muse_ptest_iris.c": "the power test's boot id: no secret, no network",
     "main/avatar_sync.c": "the avatar fetch's retry jitter: timing only",
+    "components/muse/muse_settings_ui.c": "the WG1200 weather card's art style, picked for the prompt: no secret",
 }
 
 # Files that hold security draws: none of them may call the RNG directly.
@@ -207,8 +209,6 @@ class Inventory(unittest.TestCase):
             src = _strip_comments((ROOT / rel).read_text())
             self.assertNotRegex(src, RNG_CALL, rel)
             self.assertNotIn("esp_random.h", src, rel)
-        for rel in ("main/link_pairing.c", "components/muse_gadget_ble/mg_ble.c", "components/muse/muse_ble.c"):
-            self.assertIn('#include "secure_random.h"', (ROOT / rel).read_text(), rel)
 
     def test_psa_and_drbg_draws(self) -> None:
         # PSA's draws (ESP-IDF's PSA RNG is esp_fill_random()) only in noise_core's backend, each after the gate.

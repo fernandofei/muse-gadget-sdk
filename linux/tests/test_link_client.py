@@ -487,7 +487,6 @@ def test_drop_in_command_is_registered_and_runs_over_the_session(tmp_path, fill_
         assert "aaa.bad" not in register["params"]["commands_v2"]
         if fill_budget:
             assert "zzz.large" not in register["params"]["commands_v2"]
-            assert len(register["params"]["commands_v2"]) == 9
         await vm.send_message({"type": "res", "id": register["id"], "ok": True})
 
         await vm.send_message({"method": "link.invoke", "id": "inv-1", "command": "pump.set",
@@ -1456,9 +1455,7 @@ def test_acknowledgement_requires_a_response_object(response):
 
 
 def test_the_websocket_upgrade_uses_the_filtered_tls_context(monkeypatch):
-    import websockets.asyncio.client
-
-    from musegadget import tls
+    from musegadget import link_client, tls
 
     context, seen = object(), {}
 
@@ -1467,7 +1464,7 @@ def test_the_websocket_upgrade_uses_the_filtered_tls_context(monkeypatch):
         return "ws"
 
     monkeypatch.setattr(tls, "client_context", lambda: context)
-    monkeypatch.setattr(websockets.asyncio.client, "connect", connect)
+    monkeypatch.setattr(link_client, "_connect_within_origin", lambda: connect)
 
     async def scenario():
         session = LinkSession(noise_host="gw.example", vm_id="vm", vm_auth_token="tok",

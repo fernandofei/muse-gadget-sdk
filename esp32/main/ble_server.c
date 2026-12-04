@@ -58,6 +58,7 @@
 
 #include "cJSON.h"
 #include "config_store.h"
+#include "device_key.h"
 #include "link_pairing.h"
 #include "resetup_gap.h"
 #include "app.h"
@@ -200,6 +201,8 @@ typedef struct {
     char *noise_host;
     bool proxy_present;
     network_proxy_config_t proxy;
+    bool has_device_key;
+    device_key_binding_t device_key;
     uint32_t session_generation;
 } provision_args_t;
 
@@ -246,6 +249,7 @@ static void provision_task(void *arg) {
                           a->api_url_v2 ? a->api_url_v2 : "",
                           a->noise_host ? a->noise_host : "",
                           a->proxy_present ? &a->proxy : NULL,
+                          a->has_device_key ? &a->device_key : NULL,
                           a->session_generation);
     }
     secure_free_str(a->ssid);
@@ -258,6 +262,7 @@ static void provision_task(void *arg) {
     secure_free_str(a->api_url_v2);
     secure_free_str(a->noise_host);
     network_proxy_wipe(&a->proxy, sizeof(a->proxy));
+    mbedtls_platform_zeroize(&a->device_key, sizeof(a->device_key));
     free(a);
     stack_monitor_record(NULL);
     helper_task_delete(NULL);
@@ -272,14 +277,16 @@ static void scan_task(void *arg) {
 typedef struct {
     char *url;
     bool force;
+    uint32_t session_generation;
 } ota_args_t;
 
 static void ble_ota_task(void *arg) {
     ota_args_t *a = (ota_args_t *)arg;
-    if (s_cb.on_ota) {
-        s_cb.on_ota(a->url ? a->url : "", a->force);
+    if (s_cb.on_ota
+        && link_pairing_provisioning_session_valid(a->session_generation)) {
+        s_cb.on_ota(a->url ? a->url : "", a->force, a->session_generation);
     }
-    free(a->url);
+    secure_free_str(a->url);
     free(a);
     stack_monitor_record(NULL);
     vTaskDelete(NULL);
@@ -529,10 +536,13 @@ static void dispatch_command_ex(const uint8_t *data, size_t len, bool decrypted)
                     delete_command_json(root, decrypted);
                     return;
                 }
-                if (xTaskCreate(ble_ota_task, "ble_ota", 4096, a, 5, NULL) != pdPASS) {
-                    free(a->url);
+                a->session_generation = link_pairing_mark_provisioning_active();
+                if (a->session_generation == 0
+                    || xTaskCreate(ble_ota_task, "ble_ota", 4096, a, 5, NULL) != pdPASS) {
+                    uint32_t generation = a->session_generation;
+                    secure_free_str(a->url);
                     free(a);
-                    ble_server_send_status("error_operation_in_progress");
+                    ble_server_send_pairing_status("error_operation_in_progress", generation);
                 }
             }
         }
@@ -560,9 +570,11 @@ static void dispatch_command_ex(const uint8_t *data, size_t len, bool decrypted)
                          && cJSON_IsString(rt) && rt->valuestring && *rt->valuestring
                          && cJSON_IsString(tt) && tt->valuestring
                          && strcmp(tt->valuestring, "device") == 0;
+        // The password is a string, which may be empty: an open network
+        // has none.
         bool wifi_ok = cJSON_IsString(s) && cJSON_IsString(p)
                        && s->valuestring && p->valuestring
-                       && *s->valuestring && *p->valuestring;
+                       && *s->valuestring;
         // A gadget whose Wi-Fi is optional or absent provisions tokens only
         // when ssid and password are both absent or empty.
         bool token_only = wifi != LINK_WIFI_REQUIRED
@@ -589,6 +601,21 @@ static void dispatch_command_ex(const uint8_t *data, size_t len, bool decrypted)
                 delete_command_json(root, decrypted);
                 return;
             }
+#if CONFIG_HOMEHUB_DEVICE_KEY_AUTH
+            // Parsed straight into the worker's arguments, so no copy of the
+            // key sits on the BLE host stack. INVALID leaves it wiped. A build
+            // without device-key auth ignores the fields.
+            device_key_fields_t device_key_fields =
+                device_key_parse_provision(root, &a->device_key);
+            if (device_key_fields == DEVICE_KEY_FIELDS_INVALID) {
+                network_proxy_wipe(&a->proxy, sizeof(a->proxy));
+                free(a);
+                ble_server_send_status("error_invalid_device_key");
+                delete_command_json(root, decrypted);
+                return;
+            }
+            a->has_device_key = device_key_fields == DEVICE_KEY_FIELDS_VALID;
+#endif
             // Token-only: no ssid reaches on_provision, which skips Wi-Fi.
             if (!token_only) {
                 a->ssid = dup_str(s->valuestring);
@@ -615,6 +642,7 @@ static void dispatch_command_ex(const uint8_t *data, size_t len, bool decrypted)
                 secure_free_str(a->username);
                 secure_free_str(a->ota_url);
                 network_proxy_wipe(&a->proxy, sizeof(a->proxy));
+                mbedtls_platform_zeroize(&a->device_key, sizeof(a->device_key));
                 free(a);
                 ble_server_send_status("error_operation_in_progress");
                 delete_command_json(root, decrypted);
@@ -628,6 +656,7 @@ static void dispatch_command_ex(const uint8_t *data, size_t len, bool decrypted)
                     secure_free_str(a->refresh_token);
                     secure_free_str(a->username);
                     network_proxy_wipe(&a->proxy, sizeof(a->proxy));
+                    mbedtls_platform_zeroize(&a->device_key, sizeof(a->device_key));
                     free(a);
                     ble_server_send_status("error_operation_in_progress");
                     delete_command_json(root, decrypted);
@@ -667,6 +696,7 @@ static void dispatch_command_ex(const uint8_t *data, size_t len, bool decrypted)
                 secure_free_str(a->api_url_v2);
                 secure_free_str(a->noise_host);
                 network_proxy_wipe(&a->proxy, sizeof(a->proxy));
+                mbedtls_platform_zeroize(&a->device_key, sizeof(a->device_key));
                 free(a);
                 ble_server_send_pairing_status("error_operation_in_progress", generation);
                 ble_server_disconnect_pairing_session(generation);
@@ -1841,7 +1871,7 @@ static esp_timer_handle_t s_safeid_timer;
 static void safeid_back(void *arg) {
     (void)arg;
     ESP_LOGW(TAG, "bench: SAFE identity boot over: restarting as the gadget");
-    muse_restart(MUSE_RESTART_CONSOLE);
+    muse_restart_soon(MUSE_RESTART_CONSOLE);   // the esp_timer task: too small a stack for the restart
 }
 
 void ble_server_bench_safe_identity(void) {

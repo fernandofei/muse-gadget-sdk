@@ -28,9 +28,11 @@ enum Tests {
     }
 
     static func main() {
+        BenchTests.run()
         CapsTests.run()
         GadgetLinkProofTests.run()
         PanelScalerTests.run()
+        PickUrlTests.run()
         StartGrantTests.run()
         UiInputGateTests.run()
         TokenProofTests.run(vectors: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "")
