@@ -31,22 +31,32 @@
 #include "bsp/esp-bsp.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_video_device.h"
+#include "esp_video_init.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "linux/videodev2.h"
+#include "nvs.h"
 
+#include <fcntl.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "muse_board.h"
 #include "muse_audio.h"
 #include "muse_mem.h"
 #include "muse_pmu.h"
 #include "muse_state.h"
+#include "muse_ui.h"
 
 #define TAG "stackchan"
 
@@ -110,6 +120,37 @@
 #define PY32_BOOT_TIMEOUT_MS   1200
 #define PY32_BOOT_RETRY_MS     150
 
+/* Avatar center double-tap toggles opt-in camera motion tracking (default: off) */
+#define NVS_STACKCHAN_NS       "stackchan"
+#define NVS_KEY_CAM_FOLLOW     "cam_follow"
+#define AVATAR_TAP_X_MIN       60
+#define AVATAR_TAP_X_MAX       260
+#define AVATAR_TAP_Y_MIN       45
+#define AVATAR_TAP_Y_MAX       195
+#define TAP_MAX_HOLD_US        350000
+#define TAP_MAX_MOVE_PX        24
+#define DOUBLE_TAP_MIN_US      50000
+#define DOUBLE_TAP_MAX_US      450000
+#define DOUBLE_TAP_MAX_DIST_PX 44
+
+/* Lightweight GC0308 grayscale motion tracker (320x240 -> 40x30 cell grid) */
+#define CAM_FRAME_W            320
+#define CAM_FRAME_H            240
+#define CAM_GRID_W             40
+#define CAM_GRID_H             30
+#define CAM_GRID_CELLS         (CAM_GRID_W * CAM_GRID_H)
+#define CAM_BUF_COUNT          2
+#define CAM_CELL_DIFF_THRESH   18
+#define CAM_MIN_CHANGED_CELLS  6
+#define CAM_MAX_CHANGED_CELLS  550
+#define CAM_DEADZONE_X         0.14f
+#define CAM_DEADZONE_Y         0.18f
+#define CAM_YAW_GAIN           68.0f
+#define CAM_PITCH_GAIN         34.0f
+#define CAM_YAW_MAX_STEP       55
+#define CAM_PITCH_MAX_STEP     24
+#define CAM_SETTLE_US          480000
+
 typedef struct {
     int runtime_min;
     int runtime_max;
@@ -126,10 +167,124 @@ static bool s_pmu = false;
 static bool s_servos_ready = false;
 static i2c_master_dev_handle_t s_py32_dev = NULL;
 static TaskHandle_t s_motion_task = NULL;
+static TaskHandle_t s_cam_task = NULL;
+static atomic_bool s_cam_follow_enabled = false;
+static atomic_bool s_powering_off = false;
+static atomic_uint s_toggle_feedback_seq = 0;
+static atomic_uint s_track_move_seq = 0;
+static atomic_int s_track_yaw = YAW_CENTER;
+static atomic_int s_track_pitch = PITCH_CENTER;
 static pitch_stall_t s_pitch_stall = {
     .runtime_min = PITCH_MIN,
     .runtime_max = PITCH_MAX,
 };
+
+static void cam_follow_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_STACKCHAN_NS, NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    uint8_t val = 0;
+    if (nvs_get_u8(h, NVS_KEY_CAM_FOLLOW, &val) == ESP_OK) {
+        atomic_store(&s_cam_follow_enabled, val != 0);
+    }
+    nvs_close(h);
+}
+
+static void cam_follow_save(bool enabled)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_STACKCHAN_NS, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    if (nvs_set_u8(h, NVS_KEY_CAM_FOLLOW, enabled ? 1 : 0) == ESP_OK) {
+        (void)nvs_commit(h);
+    }
+    nvs_close(h);
+}
+
+static void avatar_touch_cb(lv_event_t *e)
+{
+    static bool s_down_valid = false;
+    static int32_t s_down_x = 0, s_down_y = 0;
+    static int64_t s_down_us = 0;
+    static int32_t s_last_tap_x = 0, s_last_tap_y = 0;
+    static int64_t s_last_tap_us = 0;
+
+    lv_indev_t *indev = lv_event_get_user_data(e);
+    if (!indev) {
+        return;
+    }
+
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        s_down_valid = false;
+        if (muse_ui_dark() || !muse_ui_face_active() || muse_state_mode(NULL) != MUSE_MODE_IDLE) {
+            s_last_tap_us = 0;
+            return;
+        }
+        lv_point_t pt;
+        lv_indev_get_point(indev, &pt);
+        if (pt.x >= AVATAR_TAP_X_MIN && pt.x <= AVATAR_TAP_X_MAX &&
+            pt.y >= AVATAR_TAP_Y_MIN && pt.y <= AVATAR_TAP_Y_MAX) {
+            s_down_valid = true;
+            s_down_x = pt.x;
+            s_down_y = pt.y;
+            s_down_us = esp_timer_get_time();
+        } else {
+            s_last_tap_us = 0;
+        }
+        return;
+    }
+
+    if (code != LV_EVENT_RELEASED || !s_down_valid) {
+        return;
+    }
+    s_down_valid = false;
+
+    if (muse_ui_touch_swiped() || muse_ui_dark() || !muse_ui_face_active() ||
+        muse_state_mode(NULL) != MUSE_MODE_IDLE) {
+        s_last_tap_us = 0;
+        return;
+    }
+
+    int64_t now = esp_timer_get_time();
+    if (now - s_down_us > TAP_MAX_HOLD_US) {
+        s_last_tap_us = 0;
+        return;
+    }
+
+    lv_point_t pt;
+    lv_indev_get_point(indev, &pt);
+    if (abs((int)(pt.x - s_down_x)) > TAP_MAX_MOVE_PX ||
+        abs((int)(pt.y - s_down_y)) > TAP_MAX_MOVE_PX) {
+        s_last_tap_us = 0;
+        return;
+    }
+
+    if (s_last_tap_us > 0) {
+        int64_t dt = now - s_last_tap_us;
+        if (dt >= DOUBLE_TAP_MIN_US && dt <= DOUBLE_TAP_MAX_US &&
+            abs((int)(pt.x - s_last_tap_x)) <= DOUBLE_TAP_MAX_DIST_PX &&
+            abs((int)(pt.y - s_last_tap_y)) <= DOUBLE_TAP_MAX_DIST_PX) {
+            s_last_tap_us = 0;
+            bool enabled = !atomic_load(&s_cam_follow_enabled);
+            atomic_store(&s_cam_follow_enabled, enabled);
+            cam_follow_save(enabled);
+            atomic_store(&s_track_yaw, YAW_CENTER);
+            atomic_store(&s_track_pitch, PITCH_CENTER);
+            atomic_fetch_add(&s_toggle_feedback_seq, 1);
+            muse_state_set_hint(enabled ? "Camera follow on" : "Camera follow off");
+            ESP_LOGI(TAG, "Camera motion follow %s (avatar double-tap)", enabled ? "enabled" : "disabled");
+            return;
+        }
+    }
+
+    s_last_tap_x = pt.x;
+    s_last_tap_y = pt.y;
+    s_last_tap_us = now;
+}
 
 /* -------------------------------------------------------------------------
  * Feetech SCS0009 Serial Bus Servo Driver (with Pitch Stall Protection)
@@ -460,13 +615,292 @@ static void stackchan_set_leds_rgb(uint8_t r, uint8_t g, uint8_t b)
 }
 
 /* -------------------------------------------------------------------------
- * Background Motion & Expressive State Animation Task
+ * Onboard GC0308 Camera Motion Tracker (Opt-in via Avatar Double-Tap)
  * ------------------------------------------------------------------------- */
 
 static int clamp_int(int val, int min_val, int max_val)
 {
     return val < min_val ? min_val : (val > max_val ? max_val : val);
 }
+
+typedef struct {
+    int fd;
+    uint8_t *bufs[CAM_BUF_COUNT];
+    size_t lens[CAM_BUF_COUNT];
+    bool streaming;
+    bool video_inited;
+} cam_ctx_t;
+
+static uint8_t s_cam_prev[CAM_GRID_CELLS];
+static uint8_t s_cam_cur[CAM_GRID_CELLS];
+
+static void cam_close(cam_ctx_t *ctx)
+{
+    if (ctx->fd >= 0) {
+        if (ctx->streaming) {
+            int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            (void)ioctl(ctx->fd, VIDIOC_STREAMOFF, &type);
+            ctx->streaming = false;
+        }
+        for (int i = 0; i < CAM_BUF_COUNT; i++) {
+            if (ctx->bufs[i] && ctx->bufs[i] != MAP_FAILED) {
+                munmap(ctx->bufs[i], ctx->lens[i]);
+            }
+            ctx->bufs[i] = NULL;
+            ctx->lens[i] = 0;
+        }
+        close(ctx->fd);
+        ctx->fd = -1;
+    }
+    if (ctx->video_inited) {
+        (void)esp_video_deinit();
+        ctx->video_inited = false;
+        (void)bsp_feature_enable(BSP_FEATURE_CAMERA, false);
+        ESP_LOGI(TAG, "Camera stopped and powered down");
+    }
+}
+
+static bool cam_open(cam_ctx_t *ctx)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->fd = -1;
+
+    bsp_camera_cfg_t cam_cfg = { 0 };
+    esp_err_t err = bsp_camera_start(&cam_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "bsp_camera_start failed: %s", esp_err_to_name(err));
+        (void)bsp_feature_enable(BSP_FEATURE_CAMERA, false);
+        return false;
+    }
+    ctx->video_inited = true;
+
+    ctx->fd = open(ESP_VIDEO_DVP_DEVICE_NAME, O_RDWR);
+    if (ctx->fd < 0) {
+        ESP_LOGW(TAG, "Failed to open %s", ESP_VIDEO_DVP_DEVICE_NAME);
+        cam_close(ctx);
+        return false;
+    }
+
+    struct v4l2_format fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    fmt.fmt.pix.width = CAM_FRAME_W;
+    fmt.fmt.pix.height = CAM_FRAME_H;
+    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_GREY;
+    if (ioctl(ctx->fd, VIDIOC_S_FMT, &fmt) != 0) {
+        ESP_LOGW(TAG, "VIDIOC_S_FMT (320x240 GREY) failed");
+        cam_close(ctx);
+        return false;
+    }
+
+    struct v4l2_requestbuffers req;
+    memset(&req, 0, sizeof(req));
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    req.count = CAM_BUF_COUNT;
+    if (ioctl(ctx->fd, VIDIOC_REQBUFS, &req) != 0 || req.count < 1) {
+        ESP_LOGW(TAG, "VIDIOC_REQBUFS failed");
+        cam_close(ctx);
+        return false;
+    }
+
+    int count = req.count < CAM_BUF_COUNT ? (int)req.count : CAM_BUF_COUNT;
+    for (int i = 0; i < count; i++) {
+        struct v4l2_buffer buf;
+        memset(&buf, 0, sizeof(buf));
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = (uint32_t)i;
+        if (ioctl(ctx->fd, VIDIOC_QUERYBUF, &buf) != 0) {
+            ESP_LOGW(TAG, "VIDIOC_QUERYBUF failed");
+            cam_close(ctx);
+            return false;
+        }
+        ctx->bufs[i] = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, ctx->fd, buf.m.offset);
+        if (!ctx->bufs[i] || ctx->bufs[i] == MAP_FAILED) {
+            ESP_LOGW(TAG, "Camera mmap failed");
+            cam_close(ctx);
+            return false;
+        }
+        ctx->lens[i] = buf.length;
+        if (ioctl(ctx->fd, VIDIOC_QBUF, &buf) != 0) {
+            ESP_LOGW(TAG, "VIDIOC_QBUF failed");
+            cam_close(ctx);
+            return false;
+        }
+    }
+
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(ctx->fd, VIDIOC_STREAMON, &type) != 0) {
+        ESP_LOGW(TAG, "VIDIOC_STREAMON failed");
+        cam_close(ctx);
+        return false;
+    }
+    ctx->streaming = true;
+    ESP_LOGI(TAG, "GC0308 camera active (320x240 GREY) for motion tracking");
+    return true;
+}
+
+/* Downsample 320x240 grayscale frame into 40x30 grid (4-point sample per 8x8 block). */
+static void cam_downsample_grid(const uint8_t *frame, uint8_t *grid)
+{
+    for (int gy = 0; gy < CAM_GRID_H; gy++) {
+        int y0 = gy * 8 + 2;
+        int y1 = y0 + 4;
+        const uint8_t *row0 = frame + y0 * CAM_FRAME_W;
+        const uint8_t *row1 = frame + y1 * CAM_FRAME_W;
+        uint8_t *out = grid + gy * CAM_GRID_W;
+        for (int gx = 0; gx < CAM_GRID_W; gx++) {
+            int x0 = gx * 8 + 2;
+            int sum = row0[x0] + row0[x0 + 4] + row1[x0] + row1[x0 + 4];
+            out[gx] = (uint8_t)(sum >> 2);
+        }
+    }
+}
+
+static void stackchan_camera_task(void *arg)
+{
+    (void)arg;
+    cam_ctx_t ctx = { .fd = -1 };
+    bool prev_valid = false;
+    int64_t settle_until_us = 0;
+    int64_t last_motion_us = 0;
+    bool open_failed = false;
+
+    while (1) {
+        bool enabled = atomic_load(&s_cam_follow_enabled);
+        bool powering_off = atomic_load(&s_powering_off);
+        muse_mode_t mode = muse_state_mode(NULL);
+        muse_power_t power = muse_state_power();
+        bool low_battery = !power.usb && ((power.battery_pct >= 0 && power.battery_pct <= 20) ||
+                                          (power.battery_mv > 0 && power.battery_mv <= 3500));
+
+        if (!enabled) {
+            open_failed = false;
+        }
+
+        bool want_cam = enabled && !powering_off && !low_battery && mode == MUSE_MODE_IDLE && !open_failed;
+        if (!want_cam) {
+            if (ctx.fd >= 0 || ctx.video_inited) {
+                cam_close(&ctx);
+            }
+            prev_valid = false;
+            vTaskDelay(pdMS_TO_TICKS(150));
+            continue;
+        }
+
+        if (ctx.fd < 0) {
+            if (!cam_open(&ctx)) {
+                open_failed = true;
+                atomic_store(&s_cam_follow_enabled, false);
+                cam_follow_save(false);
+                muse_state_set_hint("Camera unavailable");
+                vTaskDelay(pdMS_TO_TICKS(250));
+                continue;
+            }
+            prev_valid = false;
+            settle_until_us = esp_timer_get_time() + 600000; /* let GC0308 auto-exposure settle */
+            last_motion_us = esp_timer_get_time();
+        }
+
+        struct v4l2_buffer buf;
+        memset(&buf, 0, sizeof(buf));
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        if (ioctl(ctx.fd, VIDIOC_DQBUF, &buf) != 0) {
+            vTaskDelay(pdMS_TO_TICKS(40));
+            continue;
+        }
+
+        if (buf.index < CAM_BUF_COUNT && ctx.bufs[buf.index] && buf.bytesused >= CAM_FRAME_W * CAM_FRAME_H) {
+            cam_downsample_grid(ctx.bufs[buf.index], s_cam_cur);
+        }
+        (void)ioctl(ctx.fd, VIDIOC_QBUF, &buf);
+
+        int64_t now = esp_timer_get_time();
+        if (now < settle_until_us) {
+            prev_valid = false;
+            vTaskDelay(pdMS_TO_TICKS(60));
+            continue;
+        }
+
+        if (!prev_valid) {
+            memcpy(s_cam_prev, s_cam_cur, CAM_GRID_CELLS);
+            prev_valid = true;
+            vTaskDelay(pdMS_TO_TICKS(80));
+            continue;
+        }
+
+        /* Compute global illumination shift so exposure/light flicker is ignored */
+        int32_t diff_sum = 0;
+        for (int i = 0; i < CAM_GRID_CELLS; i++) {
+            diff_sum += (int32_t)s_cam_cur[i] - (int32_t)s_cam_prev[i];
+        }
+        int32_t mean_diff = diff_sum / CAM_GRID_CELLS;
+
+        int32_t sum_w = 0;
+        int32_t sum_wx = 0;
+        int32_t sum_wy = 0;
+        int changed = 0;
+        for (int gy = 0; gy < CAM_GRID_H; gy++) {
+            int row_off = gy * CAM_GRID_W;
+            for (int gx = 0; gx < CAM_GRID_W; gx++) {
+                int i = row_off + gx;
+                int d = abs((int)s_cam_cur[i] - (int)s_cam_prev[i] - (int)mean_diff);
+                if (d > CAM_CELL_DIFF_THRESH) {
+                    int w = d - CAM_CELL_DIFF_THRESH;
+                    sum_w += w;
+                    sum_wx += gx * w;
+                    sum_wy += gy * w;
+                    changed++;
+                }
+            }
+        }
+        memcpy(s_cam_prev, s_cam_cur, CAM_GRID_CELLS);
+
+        if (changed >= CAM_MIN_CHANGED_CELLS && changed <= CAM_MAX_CHANGED_CELLS && sum_w > 0) {
+            float cx = (float)sum_wx / (float)sum_w;
+            float cy = (float)sum_wy / (float)sum_w;
+            float err_x = (cx - ((CAM_GRID_W - 1) * 0.5f)) / ((CAM_GRID_W - 1) * 0.5f);
+            float err_y = (cy - ((CAM_GRID_H - 1) * 0.5f)) / ((CAM_GRID_H - 1) * 0.5f);
+            last_motion_us = now;
+
+            if (fabsf(err_x) >= CAM_DEADZONE_X || fabsf(err_y) >= CAM_DEADZONE_Y) {
+                int dyaw = fabsf(err_x) >= CAM_DEADZONE_X
+                    ? clamp_int((int)(-err_x * CAM_YAW_GAIN), -CAM_YAW_MAX_STEP, CAM_YAW_MAX_STEP)
+                    : 0;
+                int dpitch = fabsf(err_y) >= CAM_DEADZONE_Y
+                    ? clamp_int((int)(-err_y * CAM_PITCH_GAIN), -CAM_PITCH_MAX_STEP, CAM_PITCH_MAX_STEP)
+                    : 0;
+                int next_yaw = clamp_int(atomic_load(&s_track_yaw) + dyaw, YAW_MIN, YAW_MAX);
+                int next_pitch = clamp_int(atomic_load(&s_track_pitch) + dpitch, PITCH_MIN, PITCH_MAX);
+                atomic_store(&s_track_yaw, next_yaw);
+                atomic_store(&s_track_pitch, next_pitch);
+                atomic_fetch_add(&s_track_move_seq, 1);
+                settle_until_us = now + CAM_SETTLE_US;
+                prev_valid = false;
+                ESP_LOGD(TAG, "Cam motion: cells=%d cx=%.1f cy=%.1f -> yaw=%d pitch=%d",
+                         changed, cx, cy, next_yaw, next_pitch);
+            }
+        } else if (now - last_motion_us > 20000000LL) {
+            /* Return gently to center after 20 s without motion */
+            if (atomic_load(&s_track_yaw) != YAW_CENTER || atomic_load(&s_track_pitch) != PITCH_CENTER) {
+                atomic_store(&s_track_yaw, YAW_CENTER);
+                atomic_store(&s_track_pitch, PITCH_CENTER);
+                atomic_fetch_add(&s_track_move_seq, 1);
+                settle_until_us = now + CAM_SETTLE_US;
+                prev_valid = false;
+            }
+            last_motion_us = now;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(80));
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Background Motion & Expressive State Animation Task
+ * ------------------------------------------------------------------------- */
 
 static void stackchan_motion_task(void *arg)
 {
@@ -485,6 +919,10 @@ static void stackchan_motion_task(void *arg)
     muse_mode_t prev_mode = MUSE_MODE_BOOT;
     bool torque_active = true;
     uint32_t idle_settle_ticks = 0;
+    unsigned last_toggle_seq = atomic_load(&s_toggle_feedback_seq);
+    unsigned last_track_seq = atomic_load(&s_track_move_seq);
+    uint32_t toggle_feedback_ticks = 0;
+    bool toggle_feedback_on = false;
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(40)); /* 25 Hz loop */
@@ -500,6 +938,21 @@ static void stackchan_motion_task(void *arg)
         bool on_battery = !power.usb;
         bool low_battery = on_battery && ((power.battery_pct >= 0 && power.battery_pct <= 20) ||
                                           (power.battery_mv > 0 && power.battery_mv <= 3500));
+
+        /* Handle avatar double-tap toggle feedback in idle */
+        unsigned toggle_seq = atomic_load(&s_toggle_feedback_seq);
+        if (toggle_seq != last_toggle_seq) {
+            last_toggle_seq = toggle_seq;
+            toggle_feedback_on = atomic_load(&s_cam_follow_enabled);
+            toggle_feedback_ticks = 22; /* ~0.9 s visual & motion confirmation */
+            idle_settle_ticks = 0;
+            if (!low_battery && !torque_active) {
+                scs_set_torque(SERVO_ID_YAW, true);
+                scs_set_torque(SERVO_ID_PITCH, true);
+                pitch_stall_reset();
+                torque_active = true;
+            }
+        }
 
         /* Low battery safety guard: release servo torque and turn off LEDs to protect battery cell */
         if (low_battery && torque_active) {
@@ -541,6 +994,51 @@ static void stackchan_motion_task(void *arg)
         }
 
         case MUSE_MODE_IDLE: {
+            if (toggle_feedback_ticks > 0) {
+                toggle_feedback_ticks--;
+                if (toggle_feedback_on) {
+                    target_yaw = YAW_CENTER + 40;
+                    target_pitch = PITCH_CENTER + 15;
+                    stackchan_set_leds_rgb(0, 45, 70);
+                } else {
+                    target_yaw = YAW_CENTER;
+                    target_pitch = PITCH_CENTER;
+                    stackchan_set_leds_rgb(55, 25, 0);
+                }
+                break;
+            }
+
+            if (atomic_load(&s_cam_follow_enabled) && !low_battery) {
+                unsigned track_seq = atomic_load(&s_track_move_seq);
+                target_yaw = atomic_load(&s_track_yaw);
+                target_pitch = atomic_load(&s_track_pitch);
+
+                if (track_seq != last_track_seq) {
+                    last_track_seq = track_seq;
+                    idle_settle_ticks = 0;
+                    if (!torque_active) {
+                        scs_set_torque(SERVO_ID_YAW, true);
+                        scs_set_torque(SERVO_ID_PITCH, true);
+                        pitch_stall_reset();
+                        torque_active = true;
+                    }
+                } else {
+                    idle_settle_ticks++;
+                    /* Release holding torque after ~2.0 s stationary to keep servos cool */
+                    if (idle_settle_ticks > 50 && torque_active) {
+                        scs_set_torque(SERVO_ID_YAW, false);
+                        scs_set_torque(SERVO_ID_PITCH, false);
+                        pitch_stall_reset();
+                        torque_active = false;
+                    }
+                }
+                /* Subtle teal privacy indicator while camera motion tracking is active */
+                if (tick % 10 == 0) {
+                    stackchan_set_leds_rgb(0, 22, 16);
+                }
+                break;
+            }
+
             target_pitch = PITCH_CENTER;
             target_yaw = YAW_CENTER;
             idle_settle_ticks++;
@@ -552,18 +1050,6 @@ static void stackchan_motion_task(void *arg)
                 pitch_stall_reset();
                 torque_active = false;
                 stackchan_set_leds_rgb(0, 0, 0); /* LEDs off in idle saves ~80mA */
-            }
-
-            /* On USB power only, do a subtle glance once every 30 seconds */
-            if (power.usb && idle_settle_ticks > 750) { /* 750 * 40ms = 30s */
-                idle_settle_ticks = 0;
-                scs_set_torque(SERVO_ID_YAW, true);
-                scs_set_torque(SERVO_ID_PITCH, true);
-                pitch_stall_reset();
-                torque_active = true;
-                int glance = (tick / 750 % 2 == 0) ? 55 : -55;
-                target_yaw = YAW_CENTER + glance;
-                target_pitch = PITCH_CENTER + 15;
             }
             break;
         }
@@ -667,6 +1153,9 @@ static esp_err_t init(void)
         (void)muse_pmu_set_key_shutdown(true);
     }
 
+    /* Load saved camera motion-follow preference (defaults to off) */
+    cam_follow_load();
+
     /* Initialize PY32L020 Base IO Expander & WS2812C LEDs (with boot retry) */
     py32_init(bsp_i2c_get_handle());
 
@@ -679,6 +1168,15 @@ static esp_err_t init(void)
         res = xTaskCreate(stackchan_motion_task, "stk_act", 4096, NULL, 2, &s_motion_task);
         if (res != pdPASS) {
             ESP_LOGW(TAG, "Failed to create Stack-Chan motion task");
+        }
+    }
+
+    /* Spawn opt-in camera motion tracking task (sleeps with camera off unless enabled) */
+    res = xTaskCreateWithCaps(stackchan_camera_task, "stk_cam", 5120, NULL, 1, &s_cam_task, MUSE_BIG_CAPS);
+    if (res != pdPASS) {
+        res = xTaskCreate(stackchan_camera_task, "stk_cam", 5120, NULL, 1, &s_cam_task);
+        if (res != pdPASS) {
+            ESP_LOGW(TAG, "Failed to create Stack-Chan camera task");
         }
     }
 
@@ -701,7 +1199,15 @@ static lv_display_t *display_start(lv_indev_t **touch)
         return NULL;
     }
     *touch = bsp_display_get_input_dev();
-    return *touch ? disp : NULL;
+    if (!*touch) {
+        return NULL;
+    }
+    if (bsp_display_lock(0)) {
+        lv_indev_add_event_cb(*touch, avatar_touch_cb, LV_EVENT_PRESSED, *touch);
+        lv_indev_add_event_cb(*touch, avatar_touch_cb, LV_EVENT_RELEASED, *touch);
+        bsp_display_unlock();
+    }
+    return disp;
 }
 
 static bool display_lock(int timeout_ms)
@@ -761,6 +1267,8 @@ static esp_err_t read_power(muse_power_t *out)
 static esp_err_t power_off(void)
 {
     ESP_RETURN_ON_FALSE(s_pmu, ESP_ERR_INVALID_STATE, TAG, "no PMU");
+    atomic_store(&s_powering_off, true);
+    vTaskDelay(pdMS_TO_TICKS(150));
     ESP_RETURN_ON_ERROR(bsp_display_backlight_off(), TAG, "backlight off");
     bsp_display_lock(0);
     esp_err_t err = lvgl_port_stop();

@@ -44,7 +44,7 @@ This port brings Muse's conversational AI presence into a physical robot with ex
 
 ### 1. Expressive Head Movements & Stall Protection
 The pan/tilt servos dynamically reflect Muse's conversational state while staying within M5Stack's recommended safe range (`5°–85°` vertical; `Yaw 460`, `Pitch 690`, pitch clamped to `[636, 880]`):
-- **Idle (`MUSE_MODE_IDLE`):** Centers smoothly (`Yaw 460`, `Pitch 690`), settling into a natural neutral stance.
+- **Idle (`MUSE_MODE_IDLE`):** Centers smoothly (`Yaw 460`, `Pitch 690`), settles into a natural neutral stance, and stays still by default (camera off). **Double-tap the center avatar** on the home screen to toggle opt-in **GC0308 camera motion tracking** on/off (saved in NVS; shows a subtle teal base-LED privacy indicator while active and powers down the camera when off or on low battery).
 - **Listening (`MUSE_MODE_LISTENING`):** Tilts slightly upward toward the user (`Pitch +25`) with gentle nodding.
 - **Thinking (`MUSE_MODE_THINKING`):** Curious tilted head posture (`Yaw ±25`, `Pitch +20 ± 12`) simulating active contemplation.
 - **Speaking (`MUSE_MODE_SPEAKING`):** Conversational nodding and tilting modulated in real time by voice energy levels (`muse_state_level()`).
