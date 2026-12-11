@@ -29,7 +29,7 @@ limitations under the License.
   <a href="https://github.com/facebookincubator/muse-gadget-sdk/pull/538"><b>✅ Merged in Upstream Meta PR #538</b></a>
 </p>
 
-An expressive desktop AI robot pairing the **M5Stack CoreS3** with the **Stack-Chan motorized pan/tilt base**, bringing Meta's Muse conversational AI into physical hardware with voice-synchronized 2-DOF head kinematics, pitch stall protection, 12x WS2812C RGB LED dynamics, and auto-torque battery conservation.
+An expressive desktop AI robot pairing the **M5Stack CoreS3** with the **Stack-Chan motorized pan/tilt base**, bringing Meta's Muse conversational AI into physical hardware with voice-synchronized 2-DOF head kinematics, pitch stall protection, opt-in GC0308 camera motion tracking (double-tap the avatar), 12x WS2812C RGB LED dynamics, and auto-torque battery conservation.
 
 ---
 
