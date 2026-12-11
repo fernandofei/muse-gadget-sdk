@@ -120,6 +120,8 @@
 #define PY32_BOOT_TIMEOUT_MS   1200
 #define PY32_BOOT_RETRY_MS     150
 
+#define MOTION_STOP_WAIT_MS    500   /* power_off's wait for the motion task: its start-up centring and a loop */
+
 /* Avatar center double-tap toggles opt-in camera motion tracking (default: off) */
 #define NVS_STACKCHAN_NS       "stackchan"
 #define NVS_KEY_CAM_FOLLOW     "cam_follow"
@@ -167,6 +169,10 @@ static bool s_pmu = false;
 static bool s_servos_ready = false;
 static i2c_master_dev_handle_t s_py32_dev = NULL;
 static TaskHandle_t s_motion_task = NULL;
+/* power_off asks the motion task to stop (s_motion_stop) and waits until it
+ * has (s_motion_stopped): the servo bus and the base's LEDs then have one
+ * writer, power_off. */
+static volatile bool s_motion_stop, s_motion_stopped;
 static TaskHandle_t s_cam_task = NULL;
 static atomic_bool s_cam_follow_enabled = false;
 static atomic_bool s_powering_off = false;
@@ -290,6 +296,11 @@ static void avatar_touch_cb(lv_event_t *e)
  * Feetech SCS0009 Serial Bus Servo Driver (with Pitch Stall Protection)
  * ------------------------------------------------------------------------- */
 
+static int clamp_int(int val, int min_val, int max_val)
+{
+    return val < min_val ? min_val : (val > max_val ? max_val : val);
+}
+
 static void scs_uart_init(void)
 {
     const uart_config_t uart_cfg = {
@@ -325,10 +336,17 @@ static void scs_uart_init(void)
     ESP_LOGI(TAG, "Servos UART1 initialized on TX=%d, RX=%d @ %d baud", SCS_TX_PIN, SCS_RX_PIN, SCS_BAUD_RATE);
 }
 
+/* Every goal position goes out here, and each servo's stays inside its fixed
+ * window whoever asked for it: the head never reaches the base. */
 static void scs_write_pos(uint8_t id, uint16_t pos, uint16_t time, uint16_t speed)
 {
     if (!s_servos_ready) {
         return;
+    }
+    if (id == SERVO_ID_PITCH) {
+        pos = (uint16_t)clamp_int(pos, PITCH_MIN, PITCH_MAX);
+    } else if (id == SERVO_ID_YAW) {
+        pos = (uint16_t)clamp_int(pos, YAW_MIN, YAW_MAX);
     }
 
     uint8_t buf[13];
@@ -443,7 +461,11 @@ static void pitch_stall_reset(void)
 static bool pitch_check_stall(int target_raw_pos)
 {
     int current_pos = 0, load_abs = 0, current_abs = 0;
-    if (!scs_read_feedback(SERVO_ID_PITCH, &current_pos, &load_abs, &current_abs)) {
+    /* Only a position inside the fixed window can become a limit, as in the
+     * vendor's firmware: the head moved outside it by hand (torque off) is
+     * driven back in, not held there. */
+    if (!scs_read_feedback(SERVO_ID_PITCH, &current_pos, &load_abs, &current_abs) ||
+        current_pos < PITCH_MIN || current_pos > PITCH_MAX) {
         pitch_stall_reset();
         return false;
     }
@@ -618,11 +640,6 @@ static void stackchan_set_leds_rgb(uint8_t r, uint8_t g, uint8_t b)
  * Onboard GC0308 Camera Motion Tracker (Opt-in via Avatar Double-Tap)
  * ------------------------------------------------------------------------- */
 
-static int clamp_int(int val, int min_val, int max_val)
-{
-    return val < min_val ? min_val : (val > max_val ? max_val : val);
-}
-
 typedef struct {
     int fd;
     uint8_t *bufs[CAM_BUF_COUNT];
@@ -779,7 +796,8 @@ static void stackchan_camera_task(void *arg)
             open_failed = false;
         }
 
-        bool want_cam = enabled && !powering_off && !low_battery && mode == MUSE_MODE_IDLE && !open_failed;
+        bool want_cam = enabled && !powering_off && !s_motion_stop && !low_battery &&
+                        !muse_ui_dark() && mode == MUSE_MODE_IDLE && !open_failed;
         if (!want_cam) {
             if (ctx.fd >= 0 || ctx.video_inited) {
                 cam_close(&ctx);
@@ -919,6 +937,7 @@ static void stackchan_motion_task(void *arg)
     muse_mode_t prev_mode = MUSE_MODE_BOOT;
     bool torque_active = true;
     uint32_t idle_settle_ticks = 0;
+    bool quiet = false;   /* asleep or off: torque and LEDs off, and nothing written */
     unsigned last_toggle_seq = atomic_load(&s_toggle_feedback_seq);
     unsigned last_track_seq = atomic_load(&s_track_move_seq);
     uint32_t toggle_feedback_ticks = 0;
@@ -926,10 +945,35 @@ static void stackchan_motion_task(void *arg)
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(40)); /* 25 Hz loop */
+        if (s_motion_stop) {
+            s_motion_stopped = true;
+            while (s_motion_stop) {
+                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);   /* power_off writes now; it wakes us if it fails */
+            }
+            s_motion_stopped = false;
+            quiet = true;   /* power_off released torque and turned the LEDs off */
+            torque_active = false;
+        }
         tick++;
 
         float secs_in_mode = 0.0f;
         muse_mode_t mode = muse_state_mode(&secs_in_mode);
+
+        /* Asleep (the screen dark) or powered off: torque and LEDs off once,
+         * then no servo or LED writes until it wakes. */
+        if (mode == MUSE_MODE_OFF || muse_state_asleep()) {
+            if (!quiet) {
+                scs_set_torque(SERVO_ID_YAW, false);
+                scs_set_torque(SERVO_ID_PITCH, false);
+                stackchan_set_leds_rgb(0, 0, 0);
+                pitch_stall_reset();
+                torque_active = false;
+                quiet = true;
+            }
+            continue;
+        }
+        bool woke = quiet;   /* as on a mode change: the mode takes torque back */
+        quiet = false;
         float level = muse_state_level();
         float t = (float)(esp_timer_get_time() % 31415926) / 1000000.0f;
 
@@ -965,7 +1009,7 @@ static void stackchan_motion_task(void *arg)
             torque_active = false;
         }
 
-        if (mode != prev_mode) {
+        if (mode != prev_mode || woke) {
             ESP_LOGD(TAG, "Mode changed: %d -> %d", prev_mode, mode);
 
             /* Re-enable torque when leaving idle into an active state */
@@ -1101,17 +1145,6 @@ static void stackchan_motion_task(void *arg)
             /* Cheerful friendly turquoise LEDs reacting to speech level */
             uint8_t brightness = (uint8_t)(35 + 75.0f * level);
             stackchan_set_leds_rgb(0, brightness, (uint8_t)(brightness * 0.75f));
-            break;
-        }
-
-        case MUSE_MODE_OFF: {
-            target_yaw = YAW_CENTER;
-            target_pitch = PITCH_CENTER;
-            stackchan_set_leds_rgb(0, 0, 0);
-            scs_set_torque(SERVO_ID_YAW, false);
-            scs_set_torque(SERVO_ID_PITCH, false);
-            pitch_stall_reset();
-            torque_active = false;
             break;
         }
 
@@ -1264,11 +1297,8 @@ static esp_err_t read_power(muse_power_t *out)
     return s_pmu ? muse_pmu_read_power(out) : ESP_ERR_INVALID_STATE;
 }
 
-static esp_err_t power_off(void)
+static esp_err_t power_off_now(void)
 {
-    ESP_RETURN_ON_FALSE(s_pmu, ESP_ERR_INVALID_STATE, TAG, "no PMU");
-    atomic_store(&s_powering_off, true);
-    vTaskDelay(pdMS_TO_TICKS(150));
     ESP_RETURN_ON_ERROR(bsp_display_backlight_off(), TAG, "backlight off");
     bsp_display_lock(0);
     esp_err_t err = lvgl_port_stop();
@@ -1284,6 +1314,28 @@ static esp_err_t power_off(void)
     scs_set_torque(SERVO_ID_PITCH, false);
     stackchan_set_leds_rgb(0, 0, 0);
     return muse_pmu_power_off();
+}
+
+static esp_err_t power_off(void)
+{
+    ESP_RETURN_ON_FALSE(s_pmu, ESP_ERR_INVALID_STATE, TAG, "no PMU");
+    atomic_store(&s_powering_off, true);
+    /* The motion task stops between writes first, so power_off's own servo
+     * and LED writes are the last ones. */
+    if (s_motion_task) {
+        s_motion_stop = true;
+        for (int waited = 0; !s_motion_stopped && waited < MOTION_STOP_WAIT_MS; waited += 10) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    esp_err_t err = power_off_now();
+    /* Only reached if it didn't power off: the motion task carries on. */
+    atomic_store(&s_powering_off, false);
+    s_motion_stop = false;
+    if (s_motion_task) {
+        xTaskNotifyGive(s_motion_task);
+    }
+    return err;
 }
 
 /* SAFE mode (muse_board_t.safe_display_off): the backlight off on the AXP2101. */

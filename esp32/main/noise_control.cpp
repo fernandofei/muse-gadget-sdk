@@ -61,6 +61,7 @@
 extern "C" {
 #include "cJSON.h"
 #include "config_store.h"
+#include "identity.h"
 #include "led_status.h"
 #include "muse_bootguard.h"
 #include "session_image_core.h"
@@ -1972,6 +1973,9 @@ static void add_register_metadata_string(cJSON **metadata, cJSON *params,
 }
 
 static char *build_register_json(void) {
+    // No id the credentials are for (identity_paired_node_id()): registering under another would name the wrong
+    // device, so none goes out (the caller logs it).
+    if (!s_node_id[0]) return NULL;
     char wifi_ssid[sizeof(s_wifi_ssid)];
     copy_wifi_ssid(wifi_ssid, sizeof(wifi_ssid));
 
@@ -2076,9 +2080,8 @@ static char *build_register_json(void) {
                  "the rest stay dark, with no dithering, so draw it in white "
                  "#ffffff (lit) on black #000000 (dark) at exactly %dx%d: "
                  "icons, symbols and simple shapes work, photos and words "
-                 "don't. Plain http:// uses the least device memory. Replies "
-                 "when the image is drawn. Hides the status picture until "
-                 "display.show_animation.",
+                 "don't. Replies when the image is drawn. Hides the status "
+                 "picture until display.show_animation.",
                  disp_w, disp_h, disp_w * 2, disp_w, disp_h);
 #else
         bool mono = bits == 1;
@@ -2098,8 +2101,8 @@ static char *build_register_json(void) {
                  "baseline "
                  "(not progressive) JPEG, shrunk 1/2, 1/4 or 1/8 on the "
                  "device if needed and centred across, or raw RGB565 (high "
-                 "byte first, %d bytes per row).%s Plain http:// uses the least "
-                 "device memory. Replies when the image is drawn. Hides the "
+                 "byte first, %d bytes per row).%s Replies when the image "
+                 "is drawn. Hides the "
 #if CONFIG_HOMEHUB_LED_BACKEND_MUSE
                  "avatar until display.show_animation, a tap or the talk button. "
                  "Some Muse screens are round and cut off the corners, so keep "
@@ -2163,7 +2166,7 @@ static char *build_register_json(void) {
         // a URL there): only display.draw_file, from the VM.
         cJSON *url_required = cJSON_CreateObject();
         cJSON_AddItemToObject(url_required, "url",
-                              string_param("http:// or https:// URL of the image."));
+                              string_param("https:// URL of the image."));
         add_command(commands, "display.draw_url", desc, url_required, row_params());
         // The six-colour e-paper may first finish a status screen refresh,
         // then takes as long again for the image.
@@ -2217,7 +2220,7 @@ static char *build_register_json(void) {
                  "Clears the canvas before drawing and replies after one full refresh.", gray_desc);
         cJSON *gray_required = cJSON_CreateObject();
         cJSON_AddItemToObject(gray_required, "url",
-                              string_param("HTTP or HTTPS URL of the image."));
+                              string_param("https:// URL of the image."));
         add_command(commands, gray_command, gray_help, gray_required, row_params());
         cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, gray_command), "timeout_ms", 150000);
 #endif
@@ -2894,6 +2897,14 @@ static void reconnect_delay(uint32_t delay_ms) {
         vTaskDelay(pdMS_TO_TICKS(step));
         delay_ms -= step;
     }
+}
+
+// A wait at a random point in [ms, ms + ms/4]: devices dropped together (a VM
+// or ingress restart) don't all reconnect in the same instant, and no wait is
+// shorter than its policy's (the 60 s after a refused session, say).
+static uint32_t jittered_ms(uint32_t ms) {
+    uint32_t quarter = ms / 4;
+    return ms + (quarter ? esp_random() % (quarter + 1) : 0);
 }
 
 // Counts consecutive sessions ending in the same device-auth result and
@@ -3590,6 +3601,11 @@ static session_result_t run_session(stack_monitor_t *stack) {
         s_register_rejected = false;
         s_heartbeat_registered = false;
         char *reg_json = build_register_json();
+        if (!reg_json && !s_node_id[0]) {
+            ESP_LOGE(TAG, "no node id to register with");
+            end_reason = "no node id";
+            goto cleanup;
+        }
         if (!reg_json) {
             ESP_LOGE(TAG, "could not build link.register: int=%u/%u dma=%u/%u",
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -4000,10 +4016,11 @@ static void noise_ctrl_task(void *arg) {
         if (device != NOISE_DEVICE_KEY_AUTH_OK) {
             notify_status(noise_device_key_auth_ws_status(device));
         }
+        uint32_t wait_ms = jittered_ms(backoff);
         ESP_LOGI(TAG, "reconnect in %u ms (last session %llu ms)",
-                 (unsigned)backoff, (unsigned long long)up_ms);
+                 (unsigned)wait_ms, (unsigned long long)up_ms);
         stack_monitor_record(&stack);
-        reconnect_delay(backoff);
+        reconnect_delay(wait_ms);
     }
     stack_monitor_record(NULL);
     s_task = nullptr;
@@ -4415,9 +4432,13 @@ static bool ble_session_begin(ble_link &link, uint32_t id) {
     s_register_acked = false;
     s_register_rejected = false;
     s_heartbeat_registered = false;
+    // The id the stored tokens are for, read again when the last read couldn't (a boot's included): the session
+    // registers once the store reads.
+    if (!s_node_id[0]) noise_ctrl_set_node_id(identity_paired_node_id());
     char *reg_json = build_register_json();
     if (!reg_json) {
-        ESP_LOGE(MG_SESSION_TAG, "device session: could not build link.register");
+        ESP_LOGE(MG_SESSION_TAG, "device session: %s", s_node_id[0] ? "could not build link.register"
+                                                                  : "no node id to register with");
         return false;
     }
     link.control_tx = {reg_json, strlen(reg_json), 0, false, link.session_generation};
@@ -5173,9 +5194,9 @@ extern "C" void noise_ctrl_set_power_save(bool on) {
 }
 
 extern "C" void noise_ctrl_set_node_id(const char *node_id) {
-    if (!node_id || !*node_id || strncmp(s_node_id, node_id, sizeof(s_node_id)) == 0) return;
-    // Changes only when a setup commits (stores new credentials); a
-    // registration then follows.
+    if (!node_id || strncmp(s_node_id, node_id, sizeof(s_node_id)) == 0) return;
+    // Changes when a setup commits (stores new credentials), a registration then following, or to "" while the
+    // id the credentials are for can't be read (none registers).
     snprintf(s_node_id, sizeof(s_node_id), "%s", node_id);
 }
 
@@ -5195,6 +5216,13 @@ extern "C" void noise_ctrl_set_host(const char *host) {
     if (!allowed) ESP_LOGW(TAG, "Noise host not allowed in this build; using the default");
     snprintf(s_noise_host, sizeof(s_noise_host), "%s",
              allowed && host && *host ? host : NOISE_DEFAULT_HOST);
+}
+
+// The cached VM token, wiped before it's freed. Under s_connect_mutex.
+static void drop_auth_token(void) {
+    if (s_auth_token) device_key_wipe(s_auth_token, strlen(s_auth_token));
+    free(s_auth_token);
+    s_auth_token = nullptr;
 }
 
 extern "C" bool noise_ctrl_connect(const char *vm_id, const char *auth_token,
@@ -5219,7 +5247,7 @@ extern "C" bool noise_ctrl_connect(const char *vm_id, const char *auth_token,
     strncpy(s_vm_id, vm_id, sizeof(s_vm_id) - 1);
     s_vm_id[sizeof(s_vm_id) - 1] = '\0';
     store_wifi_ssid(network_ssid);
-    free(s_auth_token);
+    drop_auth_token();
     s_auth_token = strdup(auth_token);
 
     s_running = true;
@@ -5257,11 +5285,13 @@ extern "C" bool noise_ctrl_reconnect(const char *network_ssid) {
     char *token = s_auth_token ? strdup(s_auth_token) : nullptr;
     xSemaphoreGive(s_connect_mutex);
     bool ok = token && noise_ctrl_connect(vm_id, token, network_ssid);
+    if (token) device_key_wipe(token, strlen(token));
     free(token);
     return ok;
 }
 
-extern "C" void noise_ctrl_disconnect(void) {
+// forget: the VM and token go too, so noise_ctrl_reconnect() has nothing to start.
+static void end_session(bool forget) {
     if (!s_connect_mutex) return;
     xSemaphoreTake(s_connect_mutex, portMAX_DELAY);
     s_running = false;
@@ -5281,7 +5311,19 @@ extern "C" void noise_ctrl_disconnect(void) {
             cJSON_Delete(stale.result);
         }
     }
+    if (forget) {
+        s_vm_id[0] = '\0';
+        drop_auth_token();
+    }
     xSemaphoreGive(s_connect_mutex);
+}
+
+extern "C" void noise_ctrl_disconnect(void) {
+    end_session(false);
+}
+
+extern "C" void noise_ctrl_forget(void) {
+    end_session(true);
 }
 
 extern "C" bool noise_ctrl_is_connected(void) {

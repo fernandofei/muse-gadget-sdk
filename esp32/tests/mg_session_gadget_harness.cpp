@@ -210,11 +210,15 @@ static void error_report_mark_sent(void) {
 
 #include "link_state.inc"
 
-// The reference device's link.register (mg_session_ref.py).
+// The reference device's link.register (mg_session_ref.py); none with no node id, as noise_control.cpp's.
 static char *build_register_json(void) {
+    if (!s_node_id[0]) return nullptr;
     strncpy(s_register_req_id, SV_REGISTER_ID, sizeof(s_register_req_id) - 1);
     return strdup(SV_REGISTER);
 }
+// The id the stored tokens are for (identity.h): what the store reads now.
+static const char *s_paired_id = SV_NODE_ID;
+static const char *identity_paired_node_id(void) { return s_paired_id; }
 static void send_device_health(noise_ctrl_session_generation_t, const char *);
 static void noise_ota_status(const ota_event_t *, void *) {}
 
@@ -847,6 +851,8 @@ static void test_extra() {
     // The heartbeat a Wi-Fi gadget sends after the register reply goes over BLE too.
     reference_heartbeat = false;
     client_credits = true;
+    // A boot that couldn't read the stored node id started with none: the session reads it again and registers.
+    noise_ctrl_set_node_id("");
     connect(247, true);
     open_session(65536, 1);
     auto json = control_json(device_messages());
@@ -2035,6 +2041,14 @@ static void test_relay() {
 // after the session ends (a leak), over many cycles. Each cycle must open,
 // register and answer every invoke, so a session that never started can't
 // pass on its small footprint.
+#if defined(__SANITIZE_ADDRESS__)
+#define HEAP_COUNTED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define HEAP_COUNTED 1
+#endif
+#endif
+#ifdef HEAP_COUNTED   // without AddressSanitizer (HOST_SANITIZERS) there is no count: test_mg_session skips
 #if __has_include(<sanitizer/allocator_interface.h>)
 #include <sanitizer/allocator_interface.h>
 #else  // GCC ships no allocator_interface.h; its libasan has the call
@@ -2119,6 +2133,7 @@ static void test_heap() {
     client_sealed = false;
     if (!failures) printf("PASS gadget heap\n");
 }
+#endif  // HEAP_COUNTED
 
 // ---- task: the active task ------------------
 
@@ -2192,7 +2207,12 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "relay")) {
         test_relay();
     } else if (!strcmp(mode, "heap")) {
+#ifdef HEAP_COUNTED
         test_heap();
+#else
+        fprintf(stderr, "heap needs AddressSanitizer's allocation count\n");
+        return 2;
+#endif
     } else if (!strcmp(mode, "reask")) {
         test_reask();
     } else {

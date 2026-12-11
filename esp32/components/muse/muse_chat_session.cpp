@@ -79,9 +79,7 @@ extern "C" {
 #include "muse_account_api.h"
 #include "muse_link.h"
 #include "muse_settings.h"
-#if CONFIG_MUSE_BOARD_WXM_WG1200
 #include "muse_state.h"
-#endif
 #include "muse_wifi.h"
 }
 #include "muse_chat_priv.h"
@@ -149,6 +147,8 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 
 #define PING_US (20 * 1000000LL)
 #define DEAD_US (60 * 1000000LL)           /* nothing from the server, pongs included */
+#define PROBE_IDLE_US (5 * 1000000LL)      /* a turn on a connection this quiet pings it first */
+#define PROBE_US (2 * 1000000LL)           /* ... and replaces it if nothing comes back this soon */
 #define IDLE_CLOSE_US (10 * 60 * 1000000LL)
 #define AUTO_RETRY_MIN_US (5 * 1000000LL)  /* connecting without a turn, after a failure */
 #define AUTO_RETRY_MAX_US (120 * 1000000LL)
@@ -468,13 +468,14 @@ static constexpr bool kNoNet = true;
 static constexpr bool kNoNet = false;
 #endif
 
-static bool write_all(esp_tls_t *tls, const void *buf, size_t len)
+/* Writes all of len by `by` (now_us() time; 0: IO_TIMEOUT_US from now, ordinary session traffic). */
+static bool write_all(esp_tls_t *tls, const void *buf, size_t len, int64_t by = 0)
 {
     if (kNoNet) {
         return false;
     }
     const uint8_t *p = static_cast<const uint8_t *>(buf);
-    int64_t deadline = now_us() + IO_TIMEOUT_US;
+    int64_t deadline = by ? by : now_us() + IO_TIMEOUT_US;
     while (len) {
         if (now_us() >= deadline) {
             return false;
@@ -493,13 +494,13 @@ static bool write_all(esp_tls_t *tls, const void *buf, size_t len)
     return true;
 }
 
-/* Reads exactly len bytes, waiting up to the I/O timeout. */
-static bool read_all(esp_tls_t *tls, uint8_t *buf, size_t len)
+/* Reads exactly len bytes by `by` (as write_all: 0 waits up to the I/O timeout). */
+static bool read_all(esp_tls_t *tls, uint8_t *buf, size_t len, int64_t by = 0)
 {
     if (kNoNet) {
         return false;
     }
-    int64_t deadline = now_us() + IO_TIMEOUT_US;
+    int64_t deadline = by ? by : now_us() + IO_TIMEOUT_US;
     while (len) {
         if (now_us() >= deadline) {
             return false;
@@ -558,27 +559,28 @@ static bool ws_send_binary(esp_tls_t *tls, const uint8_t *payload, size_t len)
     return true;
 }
 
-static bool ws_send_ping(esp_tls_t *tls)
+static bool ws_send_ping(esp_tls_t *tls, int64_t by = 0)
 {
     uint8_t frame[6] = { 0x89, 0x80 };
     uint32_t key = esp_random();
     memcpy(frame + 2, &key, 4);
-    return write_all(tls, frame, sizeof(frame));
+    return write_all(tls, frame, sizeof(frame), by);
 }
 
 /*
  * Reads one WebSocket frame. With `wait` false, returns -2 at once if nothing
  * is pending. Returns the payload length, -3 for a ping/pong (answered here),
  * 0 when the peer closed, NOISE_DEVICE_KEY_WS_RECV_CLOSED for a close frame (its code in
- * s_close_code), -1 on error.
+ * s_close_code), -1 on error. Its reads and a pong's write end by `by`, as
+ * read_all's (0: the I/O timeout each).
  */
-static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait)
+static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait, int64_t by = 0)
 {
     if (kNoNet) {
         return -1;
     }
     uint8_t hdr[2];
-    int64_t deadline = now_us() + IO_TIMEOUT_US;
+    int64_t deadline = by ? by : now_us() + IO_TIMEOUT_US;
     for (;;) {
         ssize_t n = esp_tls_conn_read(tls, hdr, 1);
         if (n == 1) {
@@ -596,7 +598,7 @@ static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait)
         }
         return n == 0 ? 0 : -1;
     }
-    if (!read_all(tls, hdr + 1, 1)) {
+    if (!read_all(tls, hdr + 1, 1, by)) {
         return -1;
     }
     uint8_t opcode = hdr[0] & 0x0f;
@@ -604,12 +606,12 @@ static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait)
     uint64_t plen = hdr[1] & 0x7f;
     uint8_t ext[8];
     if (plen == 126) {
-        if (!read_all(tls, ext, 2)) {
+        if (!read_all(tls, ext, 2, by)) {
             return -1;
         }
         plen = (ext[0] << 8) | ext[1];
     } else if (plen == 127) {
-        if (!read_all(tls, ext, 8)) {
+        if (!read_all(tls, ext, 8, by)) {
             return -1;
         }
         plen = 0;
@@ -618,7 +620,7 @@ static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait)
         }
     }
     uint8_t mask[4] = { 0 };
-    if (masked && !read_all(tls, mask, 4)) {
+    if (masked && !read_all(tls, mask, 4, by)) {
         return -1;
     }
     if (plen > cap) {
@@ -631,7 +633,7 @@ static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait)
         ESP_LOGE(TAG, "WS control frame too large: %llu", (unsigned long long)plen);
         return -1;
     }
-    if (!read_all(tls, buf, plen)) {
+    if (!read_all(tls, buf, plen, by)) {
         return -1;
     }
     if (masked) {
@@ -645,10 +647,10 @@ static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait)
         return NOISE_DEVICE_KEY_WS_RECV_CLOSED;
     }
     if (opcode == 0x9) {
+        /* A pong cut short leaves half a frame on the connection: that fails it, as any failed write does. */
         uint8_t pong[6] = { 0x8A, (uint8_t)(0x80 | plen), 0, 0, 0, 0 };   /* mask key 0 */
-        write_all(tls, pong, sizeof(pong));
-        if (plen) {
-            write_all(tls, buf, plen);
+        if (!write_all(tls, pong, sizeof(pong), by) || (plen && !write_all(tls, buf, plen, by))) {
+            return -1;
         }
         return -3;
     }
@@ -881,8 +883,12 @@ static bool flush_outbound(conn_t *c)
     while (c->session->HasOutboundWebSocketPayload()) {
         auto r = c->session->WriteNextOutboundWebSocketPayload(
             ByteSpan(c->ws, ClientSession::kMaxOutboundWebSocketPayloadSize));
-        if (!r.ok() || !ws_send_binary(c->tls, c->ws, r.size())) {
-            ESP_LOGE(TAG, "send failed");
+        if (!r.ok()) {
+            ESP_LOGE(TAG, "send prepare failed: %s", r.status().str());
+            return false;
+        }
+        if (!ws_send_binary(c->tls, c->ws, r.size())) {
+            ESP_LOGE(TAG, "send failed (%u bytes)", (unsigned)r.size());
             return false;
         }
     }
@@ -1038,6 +1044,7 @@ static void disconnect(const char *why)
         shrink_line(&s);   /* not held while disconnected */
     }
     s_connected = false;
+    muse_state_set_presence(MUSE_PRESENCE_UNKNOWN, nullptr);   /* not known again until the next subscribe */
 #if CONFIG_MUSE_REALTIME_VOICE
     muse_voice_call_disconnected();
 #endif
@@ -1211,7 +1218,9 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
              cfg.client_session ? ", last session offered" : "");
     tls_resume_keep(c.tls);
 #endif
+    int64_t t_tls = now_us();
     int status = ws_upgrade(c.tls, s_vm.vm_id, s_vm.vm_token);
+    int64_t t_upgrade = now_us();
     *http_status = status;
     if (status != 101) {
         ESP_LOGW(TAG, "upgrade rejected: HTTP %d", status);
@@ -1250,6 +1259,7 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
         strlcpy(err, "Noise handshake failed", err_cap);
         return false;
     }
+    int64_t t_noise = now_us();
     int fd = -1;
     if (esp_tls_get_conn_sockfd(c.tls, &fd) != ESP_OK || fd < 0) {
         strlcpy(err, "Socket error", err_cap);
@@ -1263,13 +1273,19 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
         strlcpy(err, "Subscribe failed", err_cap);
         return false;
     }
-    ESP_LOGI(TAG, "connected to VM %s in %d ms", s_vm.vm_id, (int)((now_us() - t0) / 1000));
+    ESP_LOGI(TAG, "connected to VM %s in %d ms (tls %d, upgrade %d, noise %d, subscribe %d)",
+             s_vm.vm_id, (int)((now_us() - t0) / 1000), (int)((t_tls - t0) / 1000),
+             (int)((t_upgrade - t_tls) / 1000), (int)((t_noise - t_upgrade) / 1000),
+             (int)((now_us() - t_noise) / 1000));
     return true;
 }
 
+/* Whether s_conn still answers; if not, it is dropped. Below poll_socket(). */
+static bool connection_answers(void);
+
 static bool ensure_connected(void)
 {
-    if (s_connected) {
+    if (s_connected && connection_answers()) {
         return true;
     }
     if (kNoNet || !muse_hatch_configured() || !muse_wifi_connected()) {
@@ -2418,6 +2434,22 @@ static void on_event(cJSON *line)
         last = v > last ? v : last;
     }
     cJSON *payload = cJSON_GetObjectItem(line, "payload");
+    if (!strcmp(event, "agent.status") && !cJSON_IsTrue(cJSON_GetObjectItem(payload, "is_thread"))) {
+        /* The main chat's status, whoever asked: the face shows it while idle.
+         * Older servers send only "status", where a finished run is idle too
+         * (as agent_status() reads it). */
+        const char *code = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "activity_code"));
+        if (!code) {
+            code = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "status"));
+            if (code && (!strcmp(code, "completed") || !strcmp(code, "failed"))) {
+                code = "idle";
+            }
+        }
+        muse_presence_t presence = muse_presence_from_code(code);
+        if (presence != MUSE_PRESENCE_UNKNOWN) {
+            muse_state_set_presence(presence, cJSON_GetStringValue(cJSON_GetObjectItem(payload, "activity_text")));
+        }
+    }
     if (!strcmp(event, "widget.state_updated")) {
         muse_options_receive(payload);
         return;
@@ -3021,21 +3053,31 @@ static bool on_frame(const DecodedServiceFrame &f)
  * by drop_connection(). Never erases the device key. */
 static noise_device_key_auth_result_t s_device_close = NOISE_DEVICE_KEY_AUTH_OK;
 
-/* Handles whatever the server sent. Returns false if the connection failed. */
-static bool poll_socket(void)
+/* Whether reading the socket waits for local room: TCP pushes back on the VM. */
+static bool reads_held(void)
+{
+    /* The MP3 buffer is nearly full. */
+    if (s_turn.tts_msg >= 0 && MP3_BUF - s_turn.mp3_len < MP3_POLL_ROOM) {
+        return true;
+    }
+#if CONFIG_MUSE_REALTIME_VOICE
+    if (muse_voice_call_rx_full()) {
+        return true;   /* the voice task is behind on the call's audio */
+    }
+#endif
+    return false;
+}
+
+/* Handles whatever the server sent (a close behind a pong included, before a turn uses the connection); a frame
+ * begun is read to its end by `by` (0: the I/O timeout). Returns false if the connection failed. */
+static bool poll_socket(int64_t by = 0)
 {
     static HeaderView hdrs[16];
     for (int budget = 0; budget < 8; budget++) {
-        /* Hold off while the MP3 buffer is nearly full: TCP pushes back on the VM. */
-        if (s_turn.tts_msg >= 0 && MP3_BUF - s_turn.mp3_len < MP3_POLL_ROOM) {
+        if (reads_held()) {
             return true;
         }
-#if CONFIG_MUSE_REALTIME_VOICE
-        if (muse_voice_call_rx_full()) {
-            return true;   /* the voice task is behind on the call's audio */
-        }
-#endif
-        ssize_t n = ws_recv(s_conn.tls, s_conn.rx, SCRATCH, false);
+        ssize_t n = ws_recv(s_conn.tls, s_conn.rx, SCRATCH, false, by);
         if (n == -2) {
             return true;
         }
@@ -3095,6 +3137,39 @@ static void drop_connection(const char *why)
     muse_hatch_report(MUSE_HATCH_UNTESTED, "");
 }
 
+/*
+ * A connection the network forgot while idle (a phone hotspot or carrier NAT
+ * that drops quiet flows, a roam) still looks connected: a turn on it stalls
+ * until a send times out or DEAD_US passes, and fails. Before a turn or a call
+ * uses one that has been silent PROBE_IDLE_US, it's pinged; nothing back within
+ * PROBE_US and it's replaced. The probe's own I/O ends by then too: a ping the
+ * socket won't take, or a frame that starts and stalls, would otherwise hold
+ * it for the session's 15 s I/O timeout. The mic fills the turn's backlog
+ * meanwhile. Not while reads wait for local room: the silence is ours, not the
+ * network's.
+ */
+static bool connection_answers(void)
+{
+    int64_t sent = now_us();
+    if (sent - s_conn.last_rx_us < PROBE_IDLE_US || reads_held()) {
+        return true;
+    }
+    s_conn.last_ping_us = sent;
+    int64_t by = sent + PROBE_US;
+    bool pinged = ws_send_ping(s_conn.tls, by), ok = pinged;
+    while (ok && now_us() < by) {
+        ok = poll_socket(by) && s_connected;
+        if (ok && s_conn.last_rx_us >= sent) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (s_connected) {
+        drop_connection(!pinged ? "ping failed" : ok ? "no answer to a ping" : "receive failed");
+    }
+    return false;
+}
+
 /* A realtime call is starting, running or ending. */
 static bool call_busy(void)
 {
@@ -3121,6 +3196,11 @@ static void handle(const cmd_t &cmd)
         }
         disconnect("settings changed");
         pending_clear();
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+        /* A reply the old session stored before this ran (one held back, then let through) goes with it: the turns
+         * it took are before the floor this sets. */
+        muse_review_forget();
+#endif
         forget_vm();
         s_auto_next_us = 0;
         s_auto_backoff_us = AUTO_RETRY_MIN_US;
@@ -3219,6 +3299,27 @@ static void handle(const cmd_t &cmd)
         }
         if (!turn_start(cmd.gen, false)) {
             muse_options_result(s_option_send->generation, MUSE_OPTIONS_STALE, false, "Reconnect and continue in the Muse app.");
+            break;
+        }
+        /* While turn_start() checked the connection, the question may have
+         * changed: the phone answered it, or the connection was gone and was
+         * replaced (what Muse said meanwhile never arrived, so
+         * muse_options_disconnected() said to check the Muse app). Or a press
+         * came, as when Muse is busy. Then the answer isn't sent. */
+        muse_options_t now;
+        bool changed = !muse_options_snapshot(&now) || now.generation != s_option_send->generation ||
+                       now.status != MUSE_OPTIONS_SENDING;
+        if (changed || cmd.gen != s_gen.load()) {
+            if (!changed) {
+                muse_options_result(s_option_send->generation, MUSE_OPTIONS_READY, false, "Muse is busy. Try again.");
+            }
+            ev_t ev = {};
+            ev.type = MUSE_HATCH_EV_ERROR;
+            ev.gen = cmd.gen;
+            if (changed && now.status == MUSE_OPTIONS_UNCERTAIN) {
+                strlcpy(ev.text, "LOST CONNECTION TO MUSE", sizeof(ev.text));
+            }
+            xQueueSend(s_events, &ev, 0);
             break;
         }
         char interaction[40];

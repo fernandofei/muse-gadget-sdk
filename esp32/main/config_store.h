@@ -24,12 +24,13 @@
 #include "device_key.h"
 
 // Persistent key/value config stored in NVS.
-// Setup keys: ssid, password, wifi_channel, wifi_others, wifi_hidden, wifi_proxy (see
-// wifi_known.h), access_token, refresh_token, vm_url, username, api_url,
-// api_url_v2, noise_host, setup_complete, and on gadgets setup_wifi
-// ("skipped" after token-only setup) and mg_proof_k (the token proof key,
-// hex). Device-level keys are
-// preserved by config_clear_pairing(), config_unpair() and config_clear_setup().
+// Setup keys: ssid, password, wifi_auth, wifi_channel, wifi_others, wifi_hidden,
+// wifi_proxy and a Wi-Fi trial's wifi_trial, wifi_trial_f, wifi_trial_o,
+// wifi_trial_r, wifi_trial_n (see wifi_known.h), access_token, refresh_token,
+// vm_url, username, api_url, api_url_v2, noise_host, setup_complete, and on
+// gadgets setup_wifi ("skipped" after token-only setup) and mg_proof_k (the
+// token proof key, hex). Device-level keys are preserved by
+// config_clear_pairing(), config_unpair() and config_clear_setup().
 // Device key: dev_key and dev_key_id (standard base64), bound_vm_id and
 // bound_vm_kind (the kind name the app sent; device_key.h), always written
 // and cleared as a set.
@@ -44,6 +45,11 @@
 // config_erase_face() (a completed Link setup, the console's face.erase).
 #define CONFIG_STORE_FACE_NS "mg_face"
 bool config_erase_face(void);
+
+// True for a key this store keeps in its namespace: the pairing and its re-provisioning journal, the setup marker, the
+// reset's intent, Wi-Fi and the device key. Each scope of an unpair or reset erases these in its own order; an owner
+// change's sweep of the namespace (owner_data_forget_late()) leaves them, and erases every other key there.
+bool config_store_owns(const char *key);
 
 typedef enum {
     CONFIG_KEY_LOOKUP_ERROR = -1,
@@ -95,17 +101,33 @@ bool config_get_token_pair(char *access_token, size_t access_size, char *refresh
 // current pair is for). False if none is stored (not set up, or set up by
 // firmware that stored none).
 bool config_get_node_id(char *out, size_t size);
+// The same, telling none stored (NOT_FOUND) from one there but unreadable
+// (LOOKUP_ERROR): out is filled only when FOUND.
+config_key_lookup_t config_read_node_id(char *out, size_t size);
 // The token proof key ("mg_proof_k", hex) the same way: while the journal is
 // open, the committed setup's, kept aside, so a proof and the pair it unlocks
 // are always one setup's. False if none is stored.
 bool config_get_proof_key_hex(char *out, size_t size);
 
 // Pairing convenience: removes tokens (and the token proof key), vm_url,
-// username, account-specific endpoint overrides.
+// username, account-specific endpoint overrides, and, on a set-up gadget,
+// the avatar face (an unset one's was set by hand, and stays).
 // WiFi credentials, the device key and its VM binding, and any device-level
 // keys are preserved: a refused refresh token is an unauthenticated server
-// signal and must not erase the device key.
+// signal and must not erase the device key. A Wi-Fi setup staged and never
+// committed (SETUP_STAGED_KEY without the setup marker) is the exception: its
+// binding goes. False, with nothing erased, when the setup marker (or, unset,
+// the staged mark) can't be read.
 bool config_clear_pairing(void);
+
+/* NVS too full for an owner reset's records (its intent here, the owner data
+ * wipe's marks): erases the last owner's entries a set-up gadget can do
+ * without, so boot still sees it set up if power is cut meanwhile: the avatar
+ * face (on a set-up gadget only: an unset one's was set by hand), the account
+ * name, the SDK hint, avatar sync's VM, the refresh token and, for a factory
+ * reset (forget_wifi), every Wi-Fi entry but the network's name. false: one
+ * wouldn't erase, or a writer is mid-write. */
+bool config_make_room_for_reset(bool forget_wifi);
 
 // Unpair: config_clear_pairing() plus the setup-complete marker, so the device
 // can pair again. WiFi credentials and the device key are preserved. This is
@@ -170,16 +192,38 @@ config_device_key_state_t config_get_device_key_text(char *key_b64, size_t key_c
                                                      char *vm_kind, size_t vm_kind_cap);
 
 bool config_is_provisioned(void);
+/* Tokens in NVS a boot left the gadget unset with (a Wi-Fi setup's staged ones
+ * it couldn't drop, or whose mark it couldn't read, a pair it couldn't mark set
+ * up, or a setup it couldn't clear yet because an update still to be verified
+ * couldn't be kept, app.c): until a setup stores its own pair,
+ * config_is_provisioned() and config_get_token_pair() read none and
+ * config_set_up_or_unreadable() reads set up. Until the restart; the next boot
+ * decides again. */
+void config_withhold_credentials(void);
+bool config_credentials_withheld(void);
 bool config_setup_complete(void);
 /* Set up, or its marker can't be read (any NVS error but "not found"): who
  * fails closed asks this, so an unreadable marker never reads as unset. */
 bool config_setup_complete_or_unreadable(void);
+/* Set up by Link setup, failing closed: its marker or a device token, or
+ * either of them there but unreadable. A namespace never written reads unset. */
+bool config_set_up_or_unreadable(void);
 bool config_mark_setup_complete(void);
 bool config_clear_setup_complete(void);
 // Token-only gadget setup records that it skipped Wi-Fi, so boot recovery
 // keeps a setup without Wi-Fi credentials.
 bool config_wifi_skipped(void);
 bool config_mark_wifi_skipped(void);
+/* A Wi-Fi setup's credentials stored before its VM check and owner wipe (app.c on_provision): until the setup marker,
+ * boot drops them (setup_boot.h), never taking them for a pair from older firmware. Goes with the pairing. */
+#define SETUP_STAGED_KEY "setup_staged"
+bool config_mark_setup_staged(void);
+/* True when the mark is there or can't be read: a boot never promotes a pair it can't rule out as staged. */
+bool config_setup_staged_or_unreadable(void);
+/* The mark's value once the setup's commit has begun (app.c commit_setup()): what was set by hand goes from there, so
+ * a boot that finds it finishes the setup rather than drop it. */
+#define SETUP_STAGED_COMMITTING "commit"
+bool config_mark_setup_committing(void);
 
 // Re-provisioning a set-up gadget (protocols/README.md, Gadget setup v2): its
 // provisioning overwrites Link's setup keys (the tokens, the proof key, the
@@ -195,6 +239,14 @@ bool config_mark_wifi_skipped(void);
 // config_clear_setup() erase the journal first.
 bool config_reprovision_begin(void);
 bool config_reprovision_open(void);
+// The journal as one read tells it (a read that fails is tried once more):
+// open, closed, or unknown (it can't be read).
+typedef enum {
+    CONFIG_JOURNAL_CLOSED = 0,
+    CONFIG_JOURNAL_OPEN = 1,
+    CONFIG_JOURNAL_UNKNOWN = 2,
+} config_journal_t;
+config_journal_t config_reprovision_state(void);
 bool config_reprovision_commit(void);
 // true once no journal is open (the old values are back, or none was open).
 bool config_reprovision_rollback(void);

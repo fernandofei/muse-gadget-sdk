@@ -22,6 +22,26 @@ The ESP32 CI (`.github/workflows/esp32.yml`) packages the boards listed in
 `boards.json` from its own builds, assembles the site on every run, and deploys
 it when it runs on `main` (each push, or a run started by hand).
 
+## Scripts from this site only
+
+The page takes the SDK token and drives the board over Web Serial, so it runs
+only scripts the site serves: its Content-Security-Policy (`index.html`) has
+`script-src 'self'`, and the page's own script is `page.js`. ESP Web Tools
+10.4.0's browser bundle is vendored in `vendor/esp-web-tools/`, as the npm
+package ships it: `SOURCE.json` records the tarball's URL, its npm SHA-512
+integrity and SHA-256, and each file's SHA-256, which `tests/vendor.test.mjs`
+checks; the web flasher CI also compares them with the registry's tarball
+(`fetch_esp_web_tools.py <version> --check`). `LICENSE` is ESP Web Tools',
+`THIRD_PARTY_LICENSES.md` lists the packages its bundle includes, and its 12
+stub flashers, esptool-js 0.6.0's (`src/targets/stub_flasher/*.json` at its
+`v0.6.0` tag), are esptool's GPL-2.0-or-later flasher stubs
+(`LICENSE-GPL-2.0`). To move to another version, run
+`python3 vendor/fetch_esp_web_tools.py <version>` (it checks the tarball
+against the registry's integrity), update `THIRD_PARTY_LICENSES.md` from that
+release's `package-lock.json`, and recheck `flasher-hooks.js` against the new
+dialog and the dialog module's name in `page.js`, which loads it with the page
+(so a page left open across a deploy or rollback never needs it from the site).
+
 The M5Stack AtomS3 + Atomic Voice Base profile is experimental. It uses the
 AtomS3's 8 MB flash and has no PSRAM; replies are shown as text on its display.
 Choose **M5Stack AtomS3 + Atomic Voice Base (experimental)** in the board list
@@ -72,6 +92,9 @@ SHA-256 prefix.
   and leaving the page asks first.
 - **Wrist-worn products** (`worn` in `boards.json`) also get "Take the
   gadget off your wrist..." beside the board and during the transfer.
+- **Boards that keep their maker's data** (`"erase": false` in `boards.json`)
+  are never erased: the installer doesn't ask, and an erase it starts is
+  skipped.
 - **Save log** downloads the session's log as a .txt: ESP Web Tools' and
   esptool-js's console output, the install's states, every console line the
   version reads saw, and the token step, with every secret masked as
@@ -92,8 +115,14 @@ ESP Web Tools refuses a board whose chip doesn't match the build's. On top of
 that, `flasher-hooks.js` limits the port picker to the board's `usb` devices
 and, before erasing or writing, refuses a board whose flash can't hold the
 build's partitions (`min_flash_bytes`, which `make_manifest.py` reads from the
-partition table). It doesn't check PSRAM: esptool only sees PSRAM inside the
-chip's package, and some boards have it beside the chip.
+partition table). The manifest's parts are named by their content
+(`make_manifest.py`), so a deploy between the page's manifest and the
+installer's downloads stops the install instead of mixing builds. The minimum
+is the one in the manifest the installer installs; Connect & install stays off until the selected board's manifest has
+loaded with it (a manifest that takes over 20 seconds fails like a missing
+one), and with no minimum nothing is erased or written. It doesn't
+check PSRAM: esptool only sees PSRAM inside the chip's package, and some boards
+have it beside the chip.
 
 ## Device settings
 
@@ -157,6 +186,7 @@ languages, with `**bold**` and `` `code` ``.
 | `usb`    | no       | USB devices the board's console can show up as, as `"vid:pid"` strings (see `esp32/tools/muse/ports.py`). The port picker shows only these; leave it out if you're not sure, so the right port isn't hidden. |
 | `pacing` | no       | Paced serial writes for USB bridges that drop bytes, as `{"chunk": 32, "factor": 2}`: bytes per write, and how many times as long as a chunk takes on the wire to wait after it. Leave it out for boards that flash fine without. |
 | `worn`   | no       | `true` for a wrist-worn product: the page asks to take it off the wrist before and during the transfer, since a wake can stall the update. |
+| `erase`  | no       | `false` for a board whose flash keeps its maker's own data (factory partitions Muse leaves in place): the page never erases it and doesn't ask. Leave it out otherwise. |
 
 ## Testing locally
 
@@ -170,8 +200,9 @@ mkdir /tmp/flasher/site && tar -xf /tmp/flasher/artifact.tar -C /tmp/flasher/sit
 python3 -m http.server 8000 --bind 127.0.0.1 --directory /tmp/flasher/site
 ```
 
-To try changes to the page itself, copy `index.html` and the `.js` and
-`boards.json` files over the unpacked site and reload. A manifest made before
+To try changes to the page itself, copy `index.html`, the `.js` and
+`boards.json` files and `vendor/esp-web-tools/` (into the site's `vendor/`)
+over the unpacked site and reload. A manifest made before
 the page read versions back says `X.Y.Z+<7 hex>`; the page matches it with the
 image's `X.Y.Z+g<8 hex>` by commit prefix.
 

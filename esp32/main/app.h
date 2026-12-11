@@ -36,8 +36,8 @@ void app_run(void);
 // busy/unavailable: no callback and no ownership transfer. True means admitted;
 // a non-NULL cb runs exactly once (possibly inline, before this function
 // returns), so the caller must not touch its context afterward. The gate stays
-// held while cb runs and until reboot on APPLIED; FAILED/SKIPPED release it
-// after cb returns.
+// held while cb runs and until reboot on APPLIED and RESTARTING (the OTA boot,
+// CONFIG_HOMEHUB_OTA_BOOT); the other results release it after cb returns.
 // A reentrant start from cb is therefore busy. cb may be NULL; url is copied
 // by ota_start before return. Authentication and stale replies are the caller's.
 bool app_start_remote_ota(const char *url, bool force, ota_status_cb cb, void *user);
@@ -83,6 +83,15 @@ int64_t app_wifi_none_nearby_at(void);
 // Drops the VM session and leaves Wi-Fi, so the radio can sleep;
 // app_wifi_join_saved() brings both back. Returns false when busy.
 bool app_wifi_nap(void);
+// The setup operation gate, for Muse's phone setup writes (muse_ble.c): held
+// while one runs, so none lands during or after Reset pairing's erase. Take
+// waits up to wait_ms (never from the NimBLE host); true once held.
+bool app_setup_gate_take(int wait_ms);
+bool app_setup_gate_try(void);
+void app_setup_gate_give(void);
+// Changes whenever the pairing changes hands (a setup, a reset, an unpair), under that gate: work queued under an
+// earlier setup can tell, and is dropped.
+unsigned app_setup_generation(void);
 // Starts the BLE server if needed and keeps it advertising (or not) for Muse's
 // phone-setup service once setup is complete.
 void app_ble_companion_set(bool advertise);

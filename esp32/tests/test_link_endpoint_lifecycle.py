@@ -64,6 +64,7 @@ class LinkEndpointLifecycleTest(unittest.TestCase):
             (noise, "void noise_ctrl_set_host(const char *host)"),
             (app, "static bool save_setup_endpoints(const char *api_url, const char *api_url_v2,\n"
                   "                                 const char *noise_host)"),
+            (app, "static bool save_setup_vm(const char *preferred_vm_id)"),
             (app, "static void setup_disconnect_to_clean(void)"),
             (app, "static bool setup_wipe_to_clean(setup_reset_scope_t scope)"),
         ):
@@ -95,7 +96,8 @@ class LinkEndpointLifecycleTest(unittest.TestCase):
 typedef int esp_partition_t;
 typedef int esp_ota_img_states_t;
 static atomic_bool s_ota_pending_verify;
-static char stored[4][256];
+static bool commit_pending_image_on_this_stack(const char *why) { (void)why; return true; }   /* test_setup_ota_round.py */
+static char stored[5][256];
 static bool complete, provisioned, booting, checked_setup;
 static const char *fail_key;
 static int failures, disconnects, log_clears, accepts;
@@ -122,6 +124,7 @@ static int key_index(const char *key) {
     if (!strcmp(key, "ssid")) return 0;
     if (!strcmp(key, "api_url")) return 1;
     if (!strcmp(key, "api_url_v2")) return 3;
+    if (!strcmp(key, "setup_vm")) return 4;
     assert(!strcmp(key, "noise_host"));
     return 2;
 }
@@ -138,10 +141,16 @@ static bool config_get_str(const char *key, char *value, size_t cap) {
     return stored[index][0] != '\0';
 }
 static bool config_setup_complete(void) { checked_setup = true; return complete; }
-static bool config_is_provisioned(void) { return provisioned; }
+/* Tokens a boot leaves the gadget unset with go unused until the next boot (config_store.h). */
+static bool withheld;
+static void config_withhold_credentials(void) { withheld = true; }
+static bool config_credentials_withheld(void) { return withheld; }
+static bool config_is_provisioned(void) { return provisioned && !withheld; }
 static bool config_mark_setup_complete(void) { complete = true; return true; }
 static bool skipped;   /* a gadget's token-only setup: Wi-Fi skipped */
 static bool config_wifi_skipped(void) { return skipped; }
+/* A community build (identity.h); config_key_lookup() finds node_id whenever provisioned. */
+static bool identity_unstored_id_usable(void) { return false; }
 static bool config_clear_setup(void) {
     memset(stored, 0, sizeof(stored));
     complete = provisioned = skipped = false;
@@ -151,7 +160,7 @@ static bool config_clear_setup(void) {
  * device key, which this fixture doesn't model. */
 static bool config_clear_unfinished_setup(void) { return config_clear_setup(); }
 static bool config_clear_pairing(void) {
-    for (int i = 1; i < 4; i++) stored[i][0] = '\0';
+    for (int i = 1; i < 5; i++) stored[i][0] = '\0';
     provisioned = false;
     return true;
 }
@@ -160,7 +169,18 @@ static bool config_unpair(void) {
     complete = false;
     return true;
 }
-static bool owner_data_forget(const char *why) { (void)why; return true; }   /* test_owner_data.py */
+static bool owner_data_forget(const char *why, bool forget_wifi) {   /* test_owner_data.py */
+    (void)why; (void)forget_wifi;
+    return true;
+}
+/* A boot finishing an owner change (app.c boot_forget_owner(), run by test_link_token_refusal.py). */
+static bool boot_forget_owner(const char *why, bool (*erase_pairing)(void), bool forget_wifi) {
+    return owner_data_forget(why, forget_wifi) && erase_pairing();
+}
+/* A setup boot can't use as stored (app.c, behaviour run by test_link_token_refusal.py). */
+@UNUSABLE@
+/* A late part a power cut stopped (app.c boot_finish_late(), run by test_link_token_refusal.py). */
+static void boot_finish_late(bool setup_complete) { (void)setup_complete; }
 typedef enum {
     SETUP_RESET_KEEP_WIFI, SETUP_RESET_FORGET_WIFI, SETUP_RESET_KEEP_DEVICE_KEY,
 } setup_reset_scope_t;
@@ -169,12 +189,21 @@ static bool clear_setup_credentials(setup_reset_scope_t scope) {
 }
 #define CONFIG_KEY_NOT_FOUND 0
 #define CONFIG_KEY_FOUND 1
+#define CONFIG_KEY_LOOKUP_ERROR 2
+typedef int config_key_lookup_t;
+#define SETUP_STAGED_KEY "setup_staged"
+#define SETUP_STAGED_COMMITTING "commit"
+/* A Wi-Fi setup's commit a boot finishes, and the restart its wipe can owe (app.c, run by test_link_token_refusal.py):
+ * no staged mark here. */
+static bool finish_staged_commit(const char *why) { (void)why; return false; }
+static bool owner_data_restart_owed(void) { return false; }
+static void restart_after_setup_reset(void) {}
 #define GADGET_PROOF 0   /* app.c's: a Wi-Fi build here (no token proof key) */
 static int config_key_lookup(const char *key) {
-    (void)key;
+    if (!strcmp(key, SETUP_STAGED_KEY)) return CONFIG_KEY_NOT_FOUND;   /* a Wi-Fi setup's staged mark: none here */
     return provisioned ? 1 : CONFIG_KEY_NOT_FOUND;
 }
-static void disconnect_vm_transports(void) { disconnects++; }
+static void forget_vm_session(void) { disconnects++; }
 void diagnostic_log_clear(void) {
     assert(disconnects > log_clears);
     log_clears++;
@@ -183,8 +212,9 @@ static void wifi_mgr_disconnect(void) {}
 static void ui_set_vm(const char *value) { (void)value; }
 static void ui_set_wifi(const char *value) { (void)value; }
 @PRODUCTION@
-static void setup_fail_for_session(const char *stage, const char *status,
+static void setup_fail_for_session(const char *stage, const char *status, const char *reason,
                                    unsigned generation) {
+    assert(!strcmp(reason, ""));   /* no Wi-Fi reason past the Wi-Fi */
     assert((!strcmp(stage, "storage") && !strcmp(status, "error_storage"))
            || (!strcmp(stage, "auth") && !strcmp(status, "auth_failed")));
     assert(generation == 1);
@@ -195,7 +225,7 @@ static bool require_provisioning_pairing_session(unsigned generation) {
     return generation == 1;
 }
 static char before_api[sizeof(s_api_base)], before_noise[sizeof(s_noise_host)];
-static char before_stored[4][256];
+static char before_stored[5][256];
 // The setup's hosts aren't saved or used until its credentials are stored, so
 // the device never sends one pairing's tokens to another pairing's hosts.
 static bool accept_pairing_credentials(const char *access_token,
@@ -209,9 +239,11 @@ static bool accept_pairing_credentials(const char *access_token,
     if (accept_ok) provisioned = true;
     return accept_ok;
 }
+static const char *setup_vm_arg = "";   /* provision_v2's preferred_vm_id */
 static bool apply_endpoints_v2(const char *api_url_v2, const char *api_url,
                                const char *noise_host) {
     unsigned session_generation = 1;
+    const char *preferred_vm_id = setup_vm_arg;
     const char *access_token = "access", *refresh_token = "refresh", *username = "user";
     memcpy(before_api, s_api_base, sizeof(before_api));
     memcpy(before_noise, s_noise_host, sizeof(before_noise));
@@ -225,6 +257,7 @@ static bool apply_endpoints(const char *api_url, const char *noise_host) {
     return apply_endpoints_v2(NULL, api_url, noise_host);
 }
 static void boot_endpoints(void) {
+    withheld = false;   /* each boot decides for itself (config_resume_owner_reset()) */
     booting = true;
     @BOOT@
     booting = false;
@@ -331,8 +364,23 @@ int main(void) {
     assert(setup_wipe_to_clean(SETUP_RESET_KEEP_WIFI));
     expect_endpoints(VM_API_DEFAULT_BASE_URL, NOISE_DEFAULT_HOST);
 
-    const char *failed_keys[] = {"api_url", "api_url_v2", "noise_host"};
-    for (size_t i = 0; i < 3; i++) {
+    // The VM setup named is saved with the endpoints; a later setup without
+    // one erases it, and so does a reset.
+    reset_fixture();
+    setup_vm_arg = "4e024627-69ec-4c83-a7fa-9ff8b8d73c61";
+    assert(apply_endpoints(custom_api, custom_noise));
+    assert(!strcmp(stored[4], "4e024627-69ec-4c83-a7fa-9ff8b8d73c61"));
+    setup_vm_arg = "";
+    assert(apply_endpoints(custom_api, custom_noise));
+    assert(!stored[4][0]);
+    setup_vm_arg = "4e024627-69ec-4c83-a7fa-9ff8b8d73c61";
+    assert(apply_endpoints(custom_api, custom_noise));
+    assert(setup_wipe_to_clean(SETUP_RESET_KEEP_WIFI));
+    assert(!stored[4][0]);
+    setup_vm_arg = "";
+
+    const char *failed_keys[] = {"api_url", "api_url_v2", "noise_host", "setup_vm"};
+    for (size_t i = 0; i < 4; i++) {
         reset_fixture();
         assert(apply_endpoints(custom_api, custom_noise));
         fail_key = failed_keys[i];
@@ -384,6 +432,9 @@ int main(void) {
     return 0;
 }
 """
+        unusable = re.search(r"^typedef enum \{[^}]*\} unusable_setup_t;$", app, re.MULTILINE).group(0)
+        signature = "static unusable_setup_t unusable_setup_at_boot(const char *why, bool whole)"
+        harness = harness.replace("@UNUSABLE@", unusable + "\n" + signature + " {" + _function_body(app, signature) + "}\n")
         harness = harness.replace("@PRODUCTION@", production)
         harness = harness.replace("@PROVISION@", provision).replace("@BOOT@", boot)
         with tempfile.TemporaryDirectory() as directory:

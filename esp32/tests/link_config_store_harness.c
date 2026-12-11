@@ -215,6 +215,10 @@ static void test_lookup_is_tri_state(void) {
     s_open_error = ESP_FAIL;
     CHECK(config_key_lookup("device_state") == CONFIG_KEY_LOOKUP_ERROR,
           "open failure must not collapse to NOT_FOUND");
+    s_open_error = ESP_ERR_NVS_NOT_FOUND;   /* a namespace never written: a factory unit */
+    CHECK(config_key_lookup("device_state") == CONFIG_KEY_NOT_FOUND,
+          "a namespace that doesn't exist yet holds no key");
+    s_open_error = ESP_OK;
 }
 
 static void test_erase_propagates_commit_failure(void) {
@@ -230,7 +234,7 @@ static void test_erase_propagates_commit_failure(void) {
 
 static void test_setup_clear_verifies_credentials_and_preserves_identity(void) {
     static const char *const setup_keys[] = {
-        "access_token", "refresh_token", "auth_token", "vm_url", "username",
+        "access_token", "refresh_token", "auth_token", "vm_url", "setup_vm", "username",
         "pair_sdk_hint", "ssid", "password", "wifi_channel",
         "setup_complete", "api_url", "api_url_v2", "noise_host",
         "dev_key", "dev_key_id", "bound_vm_id", "bound_vm_kind",
@@ -290,7 +294,7 @@ static void test_setup_clear_fails_closed_on_uncommitted_credential(void) {
 
 static void test_unpair_clears_pairing_and_marker_but_keeps_wifi(void) {
     static const char *const pairing_keys[] = {
-        "access_token", "refresh_token", "auth_token", "vm_url", "username",
+        "access_token", "refresh_token", "auth_token", "vm_url", "setup_vm", "username",
         "pair_sdk_hint", "api_url", "api_url_v2", "noise_host", "setup_complete",
     };
     static const char *const wifi_keys[] = {
@@ -363,11 +367,11 @@ static void test_token_pair_is_one_update(void) {
     fake_put("access_token", "old-access");
     fake_put("refresh_token", "old-refresh");
     fake_put("mg_proof_k", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
-    fake_put("node_id", "homelink-1a2b3c");
+    fake_put("node_id", "gadget-1a2b3c");
     CHECK(config_set_token_pair("new-access", "new-refresh", 0), "a token pair update must store");
     CHECK(value_of("access_token") && strcmp(value_of("access_token"), "new-access") == 0, "access not stored");
     CHECK(value_of("refresh_token") && strcmp(value_of("refresh_token"), "new-refresh") == 0, "refresh not stored");
-    CHECK(strncmp(value_of("mg_proof_k"), "0011", 4) == 0 && strcmp(value_of("node_id"), "homelink-1a2b3c") == 0,
+    CHECK(strncmp(value_of("mg_proof_k"), "0011", 4) == 0 && strcmp(value_of("node_id"), "gadget-1a2b3c") == 0,
           "K and node_id must stay");
     CHECK(!find_entry("rp_open") && !find_entry("rp_at") && !find_entry("rp_k") && !find_entry("tok_update"),
           "the journal must be closed and its copies gone");
@@ -461,6 +465,8 @@ static void test_setup_marker_fails_closed(void) {
     s_get_error_key = NULL;
     s_open_error = ESP_FAIL;
     CHECK(config_setup_complete_or_unreadable(), "a namespace that can't be opened must read as set up");
+    s_open_error = ESP_ERR_NVS_NOT_FOUND;
+    CHECK(!config_setup_complete_or_unreadable(), "a factory unit (namespace never written) is not set up");
     s_open_error = ESP_OK;
 }
 
@@ -925,9 +931,115 @@ static void test_unpair_retiring_an_open_journal_keeps_the_committed_binding(voi
     CHECK(find_entry("rp_open") && find_entry("access_token") && find_entry("dev_key"), "nothing erased");
 }
 
+/* Who decides "set up" for an ownership gate: the marker or a device token, and a token record that can't be read
+ * counts as set up too (config_is_provisioned alone reads it as unset). */
+static void test_set_up_fails_closed(void) {
+    fake_reset();
+    CHECK(!config_set_up_or_unreadable(), "nothing stored is unset");
+    s_open_error = ESP_ERR_NVS_NOT_FOUND;
+    CHECK(!config_set_up_or_unreadable(), "a factory unit (namespace never written) is not set up");
+    s_open_error = ESP_FAIL;
+    CHECK(config_set_up_or_unreadable(), "a namespace that can't be opened must read as set up");
+    s_open_error = ESP_OK;
+    fake_put("access_token", "tok");
+    CHECK(config_set_up_or_unreadable(), "a device token is set up");
+    s_get_error_key = "access_token";
+    CHECK(!config_is_provisioned(), "config_is_provisioned itself is unchanged (false on an error)");
+    CHECK(config_set_up_or_unreadable(), "a device token that can't be read must read as set up");
+    fake_reset();
+    fake_put("auth_token", "tok");
+    s_get_error_key = "auth_token";
+    CHECK(config_set_up_or_unreadable(), "an auth token that can't be read must read as set up");
+    fake_reset();
+    fake_put("setup_complete", "1");
+    CHECK(config_set_up_or_unreadable(), "the marker alone is set up (its token dropped)");
+}
+
+/* An owner change sweeps Link's store but what it keeps itself (owner_data_forget_late()): every key of the pairing,
+ * its journal, Wi-Fi and the device key is this store's; a setting another file keeps here (the voice volume, the
+ * pixel avatar's style) or one added later is not, and goes. */
+static void test_the_owner_sweep_leaves_the_pairing_to_it(void) {
+    static const char *const own[] = {
+        "access_token", "refresh_token", "auth_token", "mg_proof_k", "setup_wifi", "username", "api_url",
+        "api_url_v2", "noise_host", "pair_sdk_hint", "vm_url", "node_id", "tok_exp", "dev_key", "dev_key_id",
+        "bound_vm_id", "bound_vm_kind", "rp_open", "rp_at", "rp_dk", "setup_complete", "owner_reset", "tok_update",
+        "ssid", "password", "wifi_channel", "wifi_others", "wifi_hidden", "wifi_proxy",
+        SETUP_STAGED_KEY,   /* a first Wi-Fi setup's own wipe runs with it there (app.c commit_setup()) */
+    };
+    for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) CHECK(config_store_owns(own[i]), own[i]);
+    static const char *const others[] = {"voice_volume", "pixel_style", "pix_test_off", "a_new_setting",
+                                         "avatar_vm"};   /* avatar sync's VM goes at every owner change */
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) CHECK(!config_store_owns(others[i]), others[i]);
+}
+
+/* A Wi-Fi setup's staged mark goes only once all it staged is verified gone: a token whose erase failed keeps it, so
+ * no boot takes that token for a pair from older firmware (setup_boot.h). */
+static void test_the_staged_mark_goes_last(void) {
+    fake_reset();
+    fake_put("access_token", "staged");
+    fake_put("refresh_token", "staged");
+    fake_put(SETUP_STAGED_KEY, "1");
+    s_commit_error_key = "access_token";
+    CHECK(!config_clear_pairing(), "a failed erase was reported as cleared");
+    CHECK(find_entry(SETUP_STAGED_KEY) != NULL, "the staged mark went before the token it stood for");
+    s_commit_error_key = NULL;
+    CHECK(config_clear_pairing() && !find_entry(SETUP_STAGED_KEY) && !find_entry("access_token"), "clear again");
+}
+
+/* A Wi-Fi setup staged and never committed set nobody up: its clear keeps the face set by hand before it and drops the
+ * device key binding it stored; a committed pairing's clear takes the face and keeps the binding (config_store.h). */
+static void test_a_staged_setups_clear_keeps_the_face_set_by_hand(void) {
+    device_key_binding_t binding = counting_binding();
+    fake_reset();
+    fake_put("pick", "3");
+    fake_put("size", "1");
+    CHECK(config_set_device_key(&binding), "fixture binding");
+    fake_put("access_token", "staged");
+    fake_put("refresh_token", "staged");
+    fake_put(SETUP_STAGED_KEY, "1");
+    CHECK(config_clear_pairing(), "staged clear");
+    CHECK(find_entry("pick") != NULL && find_entry("size") != NULL, "a staged setup's clear took the face set by hand");
+    CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_ABSENT, "a staged setup's binding outlived it");
+    CHECK(!find_entry("access_token") && !find_entry(SETUP_STAGED_KEY), "a staged setup's clear left its tokens");
+
+    fake_reset();
+    fake_put("pick", "3");
+    CHECK(config_set_device_key(&binding), "fixture binding");
+    fake_put("access_token", "committed");
+    fake_put("refresh_token", "committed");
+    fake_put("setup_complete", "1");
+    CHECK(config_clear_pairing(), "committed clear");
+    CHECK(find_entry("pick") == NULL, "a pairing's clear kept its face");
+    CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_PRESENT, "a pairing's clear took the device key");
+}
+
+/* Tokens a boot withheld read as none, and as no proof the gadget is unset, until a setup stores its own pair; the next
+ * boot decides again (config_store.h). */
+static void test_withheld_tokens_read_as_none(void) {
+    char access[16], refresh[16];
+    fake_reset();
+    fake_put("access_token", "left");
+    fake_put("refresh_token", "left");
+    CHECK(config_resume_owner_reset(), "boot");
+    config_withhold_credentials();
+    CHECK(!config_is_provisioned(), "withheld tokens read as provisioned");
+    CHECK(!config_get_token_pair(access, sizeof(access), refresh, sizeof(refresh)), "withheld tokens were read");
+    CHECK(config_set_up_or_unreadable(), "withheld tokens read as an unset gadget");
+    CHECK(config_set_token_pair("mine", "mine-r", 0) && config_is_provisioned(), "a setup's own pair stayed withheld");
+    CHECK(config_get_token_pair(access, sizeof(access), refresh, sizeof(refresh)) && !strcmp(access, "mine"),
+          "a setup's own pair unreadable");
+    config_withhold_credentials();
+    CHECK(config_resume_owner_reset() && config_is_provisioned(), "a boot kept the last boot's decision");
+}
+
 int main(void) {
+    test_a_staged_setups_clear_keeps_the_face_set_by_hand();
+    test_withheld_tokens_read_as_none();
+    test_the_staged_mark_goes_last();
     test_setup_marker_fails_closed();
+    test_set_up_fails_closed();
     test_lookup_is_tri_state();
+    test_the_owner_sweep_leaves_the_pairing_to_it();
     test_erase_propagates_commit_failure();
     test_token_pair_is_one_update();
     test_token_pair_reader_never_mixes_pairs();

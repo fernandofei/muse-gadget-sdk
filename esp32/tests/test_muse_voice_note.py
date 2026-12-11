@@ -32,10 +32,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # its helpers, also when run from esp32/ as tests.<module>
 from host_child import run_child  # noqa: E402 (macOS's pipe deadlock on a driver's input: host_child.py)
+from host_sanitizers import sanitizer_flags  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MUSE = ROOT / 'components/muse'
-SANITIZE = ['-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']
+SANITIZE = ['-O1', '-g', *sanitizer_flags()]
 ENV = {**os.environ,
        'ASAN_OPTIONS': 'detect_leaks=0:abort_on_error=1',
        'UBSAN_OPTIONS': 'halt_on_error=1:print_stacktrace=1'}
@@ -52,7 +53,7 @@ def riff_header(rate):
 
 # The POST /chat/stream envelope around the base64 WAV, written out rather than
 # read from muse_chat_priv.h: changing what the device sends must change this.
-HEAD = (b'{"node_id":"homelink-0a1b2c","message":"","output_modality":"text","device":"mcu-wearable",'
+HEAD = (b'{"node_id":"gadget-0a1b2c","message":"","output_modality":"text","device":"mcu-wearable",'
         b'"items":[{"type":"file",'
         b'"mime_type":"audio/wav","filename":"voice_note.wav","data_base64":"')
 TAIL = b'"}]}'
@@ -203,7 +204,7 @@ class VoiceNoteHelpers(unittest.TestCase):
         self.assertEqual(body, HEAD + base64.b64encode(riff_header(16000) + pcm) + TAIL)
         request = json.loads(body)
         wav = base64.b64decode(request['items'][0].pop('data_base64'), validate=True)
-        self.assertEqual(request, {'node_id': 'homelink-0a1b2c', 'message': '', 'output_modality': 'text',
+        self.assertEqual(request, {'node_id': 'gadget-0a1b2c', 'message': '', 'output_modality': 'text',
                                    'device': 'mcu-wearable', 'items': [
             {'type': 'file', 'mime_type': 'audio/wav', 'filename': 'voice_note.wav'}]})
         self.assertEqual(wav, riff_header(16000) + pcm)
@@ -213,7 +214,7 @@ class VoiceNoteHelpers(unittest.TestCase):
 
 
 HATCH_DRIVER = r'''
-extern "C" const char *muse_chat_node_id(void) { return "homelink-0a1b2c"; }
+extern "C" const char *muse_chat_node_id(void) { return "gadget-0a1b2c"; }
 
 static StreamBufferHandle_t s_in;
 static turn_t s_turn;
